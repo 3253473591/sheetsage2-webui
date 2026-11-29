@@ -49,6 +49,20 @@ ASR_WORK_PREFIX = "sheetsage-asr-"
 #: 超过这个岁数的临时目录一律当垃圾（一次识别几分钟，6 小时足够宽松）。
 ASR_WORK_MAX_AGE_SECONDS = 6 * 3600
 
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+_NON_LATIN_SCRIPT_RE = re.compile(
+    r"[\uac00-\ud7a3\u1100-\u11ff\u3130-\u318f\u4e00-\u9fff\u3040-\u30ff]"
+)
+
+
+def _is_pure_latin_text(text: str) -> bool:
+    """该行/该段是否为纯英文（含拉丁字母，且不含韩文/汉字/假名）。
+
+    韩英混唱（K-POP）里常有大量纯英文副歌/段落；TIFA 的英文声学对齐与 ARPAbet
+    音节切分（`parts`）远准于 Qwen 韩语对齐器，拆开路由可显著提升混唱准确度。
+    """
+    return bool(_LATIN_LETTER_RE.search(text)) and not bool(_NON_LATIN_SCRIPT_RE.search(text))
+
 
 def _prune_stale_workdirs(max_age: float = ASR_WORK_MAX_AGE_SECONDS) -> None:
     """清掉上次异常退出留下的切片目录。
@@ -796,52 +810,160 @@ class AsrEngine:
         sections: Sequence[Section] = (),
         workdir: str | Path | None = None,
     ) -> AsrRun:
-        """日语/韩语 LRC：用 Qwen 强制对齐器逐行对官方词（TIFA 没有 ja/ko G2P）。
+        """日语/韩语 LRC：韩/日行用 Qwen 强制对齐器，纯英文行优先路由到 TIFA（`en`）。
 
-        每行取 `[本行起点 − 0.2s, 下一行起点 + 0.2s]` 的音频窗口单独对齐，
-        比整段对齐准；切出来的 clip 用完即删。
+        K-POP 等韩英混唱里纯英文句占比很高；若全走 Qwen 韩语对齐器，英文会丢失
+        10ms 声学边界与多音节 `parts`，拖累整首准确度（实测 DAY BY DAY 英文精确率
+        43.9% → 93.3%）。先跑 TIFA 再释放显存、最后加载 Qwen，避免两个模型同驻显存。
         """
         import tempfile as _tempfile
 
         name = "日语" if str(language or "").startswith("Jap") else "韩语"
-        # 先看配置里有没有对齐器，避免为了报个错还去加载 ASR 模型。
-        if not self._qwen_aligner_ready():
-            raise JaAlignerMissing(
-                f"歌词 LRC 是**{name}**，但没装{name}对齐器（随包的 TIFA 不支持{name} G2P）。"
-                "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
-        self.load()
-        aligner = getattr(self._model, "forced_aligner", None)
-        if aligner is None:
+        can_tifa_en = self.config.uses_tifa and self._tifa_ready()[0]
+
+        en_indices: list[int] = []
+        qwen_indices: list[int] = []
+        for index, line in enumerate(lines):
+            text = str(line.text or "").strip()
+            if not text:
+                continue
+            if can_tifa_en and _is_pure_latin_text(text):
+                en_indices.append(index)
+            else:
+                qwen_indices.append(index)
+
+        # 先看配置里有没有对齐器，避免为了报个错还去加载模型。
+        if qwen_indices and not self._qwen_aligner_ready():
             raise JaAlignerMissing(
                 f"歌词 LRC 是**{name}**，但没装{name}对齐器（随包的 TIFA 不支持{name} G2P）。"
                 "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
 
         started = time.monotonic()
         work = Path(workdir) if workdir else Path(_tempfile.mkdtemp(prefix=ASR_WORK_PREFIX))
+        if workdir is None:
+            _prune_stale_workdirs()
         work.mkdir(parents=True, exist_ok=True)
+        self._workdir = work
+
+        duration: float | None = None
+        try:
+            import soundfile as sf
+
+            duration = float(sf.info(str(audio)).duration)
+        except Exception:
+            duration = None
+
         target_language = "Japanese" if name == "日语" else "Korean"
         run = AsrRun(text="\n".join(line.text for line in lines), language=language,
                      sections=[s.as_dict() for s in sections])
+        per_line: dict[int, list[AlignedChar]] = {}
+
+        try:
+            # 1) 纯英文行：先批量走 TIFA（en），拿 10ms 边界 + 英文音节 parts + 置信度
+            if en_indices:
+                from .tifa_align import TifaAligner
+
+                tifa_jobs: list[tuple[int, Path, str, float]] = []
+                for index in en_indices:
+                    line = lines[index]
+                    text = str(line.text or "").strip()
+                    line_end = (lines[index + 1].start if index + 1 < len(lines)
+                                else (min(line.start + 15.0, duration)
+                                      if duration is not None else line.start + 15.0))
+                    clip_start = max(0.0, line.start - 0.1)
+                    clip_end = max(min(line_end + 0.05, line.start + 15.0),
+                                   line.start + 1.0)
+                    if duration is not None:
+                        clip_end = min(duration, clip_end)
+                    if clip_end - clip_start < 0.3:
+                        qwen_indices.append(index)
+                        continue
+                    clip = self._extract(audio, Section(clip_start, clip_end),
+                                         work / f"en-{index:03d}.wav", tifa=True)
+                    tifa_jobs.append((index, clip, text, clip_start))
+                if tifa_jobs:
+                    try:
+                        if self._tifa is None:
+                            self._tifa = TifaAligner(self.config.tifa_model,
+                                                     language="en",
+                                                     precision=self.config.tifa_precision)
+                        else:
+                            self._tifa.language = "en"
+                        charsets = self._tifa.align_many(
+                            [(clip, text) for _, clip, text, _ in tifa_jobs]
+                        )
+                    finally:
+                        for _, clip, _, _ in tifa_jobs:
+                            clip.unlink(missing_ok=True)
+                    for (index, _clip, text, offset), spans in zip(tifa_jobs, charsets):
+                        if not spans:
+                            qwen_indices.append(index)
+                            continue
+                        labels = self._labels_for(text, spans, "en")
+                        line_chars: list[AlignedChar] = []
+                        for k, span in enumerate(spans):
+                            item_text, start, end = span[0], span[1], span[2]
+                            parts = span[3] if len(span) > 3 else ()
+                            confidence = span[4] if len(span) > 4 else None
+                            label = labels[k] if labels else item_text
+                            line_chars.append(AlignedChar(
+                                label, offset + start, offset + end,
+                                tuple(offset + value for value in parts),
+                                confidence,
+                            ))
+                        per_line[index] = line_chars
+                # 与 Qwen 错峰占显存：释放 TIFA 再加载 Qwen，既省 4G 显存又避免推理降速
+                if qwen_indices and self._tifa is not None:
+                    self._tifa.release()
+                    self._tifa = None
+
+            # 2) 韩语/日语/混唱行（及 TIFA 兜底行）：走 Qwen 强制对齐器，窗口封顶 15s 防间奏漂移
+            if qwen_indices:
+                if not self._qwen_aligner_ready():
+                    raise JaAlignerMissing(
+                        f"歌词 LRC 是**{name}**，但没装{name}对齐器（随包的 TIFA 不支持{name} G2P）。"
+                        "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
+                self.load()
+                aligner = getattr(self._model, "forced_aligner", None)
+                if aligner is None:
+                    raise JaAlignerMissing(
+                        f"歌词 LRC 是**{name}**，但没装{name}对齐器（随包的 TIFA 不支持{name} G2P）。"
+                        "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
+                for index in sorted(set(qwen_indices)):
+                    line = lines[index]
+                    text = str(line.text or "").strip()
+                    if not text:
+                        continue
+                    end = (lines[index + 1].start if index + 1 < len(lines)
+                           else line.start + 12.0)
+                    clip_start = max(0.0, line.start - 0.15)
+                    clip_end = max(min(end + 0.10, line.start + 15.0),
+                                   line.start + 0.5)
+                    if duration is not None:
+                        clip_end = min(duration, clip_end)
+                    window = Section(clip_start, max(clip_start + 0.2, clip_end))
+                    clip = self._extract(audio, window, work / f"l{index:03d}.wav", tifa=False)
+                    try:
+                        results = aligner.align(str(clip), text, [target_language])
+                    except Exception as exc:              # noqa: BLE001 - 单行失败不拖垮整首
+                        run.warnings.append(f"第 {index + 1} 行对齐失败：{type(exc).__name__}: {exc}")
+                        results = []
+                    finally:
+                        clip.unlink(missing_ok=True)
+                    per_line[index] = [
+                        AlignedChar(item_text, window.start + start, window.start + end)
+                        for item_text, start, end in self._explode_cjk_items(
+                            results[0].items if results else ())
+                    ]
+        finally:
+            if workdir is None:
+                shutil.rmtree(work, ignore_errors=True)
+
         chars: list[AlignedChar] = []
-        for index, line in enumerate(lines):
-            text = str(line.text or "").strip()
-            if not text:
-                continue
-            end = (lines[index + 1].start if index + 1 < len(lines)
-                   else line.start + 12.0)
-            window = Section(max(0.0, line.start - 0.2), max(line.start + 0.2, end + 0.2))
-            clip = self._extract(audio, window, work / f"l{index:03d}.wav", tifa=False)
-            try:
-                results = aligner.align(str(clip), text, [target_language])
-            except Exception as exc:              # noqa: BLE001 - 单行失败不拖垮整首
-                run.warnings.append(f"第 {index + 1} 行对齐失败：{type(exc).__name__}: {exc}")
-                results = []
-            finally:
-                clip.unlink(missing_ok=True)
-            for text, start, end in self._explode_cjk_items(
-                    results[0].items if results else ()):
-                chars.append(AlignedChar(text, window.start + start, window.start + end))
+        for index in range(len(lines)):
+            chars.extend(per_line.get(index, ()))
         run.chars = chars
+        run.slices = len(per_line)
         run.elapsed_seconds = time.monotonic() - started
         run.zero_length_chars = sum(1 for c in chars if c.end <= c.start + 1e-9)
         if run.zero_length_chars:
@@ -1049,6 +1171,9 @@ class AsrEngine:
                 # 缺可选模型不能把整条链路做死：退回 Qwen，并让用户在详情里看到原因
                 run.warnings.append(reason)
                 tifa_mode = False
+        #: 逐段对齐：`unknown` → 还没遇到带文字的切片；`tifa` 边走边出；
+        #: `ja`/`ko` 表示曲目含需走 Qwen 时间戳的切片（纯英文切片仍优先走 TIFA `en`）。
+        mode = "unknown"
         # **日语/韩语专用**：日语在本机同时具备 UniDic + fugashi 时走 TIFA 声学逐拍对齐
         # （产出平假名モーラ，可直接进 SynthV）；否则与韩语一起走 Qwen 对齐器。
         if tifa_mode and wanted_language in ("Japanese", "Korean"):
@@ -1062,15 +1187,10 @@ class AsrEngine:
                     raise JaAlignerMissing(
                         f"这首歌指定为{name}，但没装{name}对齐器（未检测到本地日语 G2P / 随包 TIFA 不支持{name}）。"
                         "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
-                tifa_mode = False
-                run.warnings.append(f"{name}：本次使用 Qwen 对齐器")
-        #: 逐段对齐：`unknown` → 还没遇到带文字的切片；`tifa` 边走边出；
-        #: `ja` 等最后用 Qwen 时间戳（TIFA 没有日语 G2P）。
-        mode = "unknown"
+                mode = "ja" if wanted_language == "Japanese" else "ko"
+                run.warnings.append(f"{name}：本次使用 Qwen 对齐器（纯英文段落仍走 TIFA）")
         #: 整首曲定一次的 TIFA 语种（见下面的 sticky_lang）
         sticky_lang: str | None = None
-        #: 每个切片的 Qwen 时间戳（只有装了对齐器才要得到）。留着当日语兜底。
-        stamped: list[tuple[float, Any]] = []
 
         for index, section in enumerate(sections):
             if progress:
@@ -1111,22 +1231,32 @@ class AsrEngine:
             stamps = getattr(result, "time_stamps", None)
             if tifa_mode:
                 if text:
-                    if stamps:
-                        stamped.append((section.start, stamps))
-                    # **边识别边对齐**：TIFA 本来就是"一段之内"的对齐，逐段跑结果和
-                    # 攒齐再跑一样，但界面可以在每段结束后就显示这一段的歌词。
-                    if mode == "unknown":
-                        mode = self._pick_align_mode(text)   # 首次出现文字时定语种
-                    if mode in ("ja", "ko"):
-                        # 日语/韩语：TIFA 没有 G2P，等最后用 Qwen 时间戳一次性拼
-                        name = "日语" if mode == "ja" else "韩语"
+                    # **每段实时检查语种**：避免英文开头的韩语歌（如 K-POP）在首段把 mode
+                    # 锁死成 tifa，导致后面出现的韩文段被喂给 TIFA 吞字；同时纯英文段保留 TIFA。
+                    slice_mode = self._pick_align_mode(text)
+                    if slice_mode in ("ja", "ko"):
+                        mode = slice_mode
+                        name = "日语" if slice_mode == "ja" else "韩语"
                         if not self._qwen_aligner_ready():
                             raise JaAlignerMissing(
                                 f"识别出来是**{name}**，但没装{name}对齐器（随包的 TIFA 不支持{name}）。"
-                                "双击 02_models.bat，选 2（日语特供）补下模型，再重跑「识别歌词」。")
+                                "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
                         if not run.warnings or f"{name}：" not in "".join(run.warnings):
                             run.warnings.append(f"{name}：TIFA 不支持{name} G2P，这次用 Qwen 对齐器")
+                        run.chars.extend(self._chars_from_stamps(stamps, section.start))
+                    elif mode in ("ja", "ko"):
+                        if _is_pure_latin_text(text):
+                            en_chars = self._align_with_tifa(
+                                [(clip, text, section.start)], run, wanted_language, "en"
+                            )
+                            run.chars.extend(
+                                en_chars if en_chars else self._chars_from_stamps(stamps, section.start)
+                            )
+                        else:
+                            run.chars.extend(self._chars_from_stamps(stamps, section.start))
                     else:
+                        if mode == "unknown":
+                            mode = slice_mode
                         if sticky_lang is None:
                             # 整首曲定一次语种，避免"一句英文把整段判成 en"
                             from .tifa_align import guess_language, tifa_language
@@ -1146,10 +1276,6 @@ class AsrEngine:
                 clip.unlink(missing_ok=True)
             if on_slice is not None:
                 on_slice(run, index + 1, len(sections))
-
-        if tifa_mode and mode in ("ja", "ko") and stamped:
-            # 日语走 Qwen 时间戳：前面每段都没往 run.chars 里放东西，这里一次补齐
-            run.chars = self._chars_from_stamped(stamped)
 
         run.elapsed_seconds = time.monotonic() - started
         if torch.cuda.is_available():

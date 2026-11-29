@@ -218,11 +218,11 @@ def read_midi_notes(path: Path) -> list[Note]:
 
 
 def read_manual(folder: Path) -> list[Note]:
-    """人工谱：优先 `manual.svp`，其次 `ref.mid` / `ref.midi`。"""
+    """人工谱：优先 `manual.svp`，其次 `ref.mid` / `manual.mid`。"""
     svp = folder / "manual.svp"
     if svp.is_file():
         return read_svp_notes(svp)
-    for name in ("ref.mid", "ref.midi"):
+    for name in ("ref.mid", "ref.midi", "manual.mid", "manual.midi"):
         candidate = folder / name
         if candidate.is_file():
             return read_midi_notes(candidate)
@@ -872,7 +872,7 @@ def pending(root: Path, *, exclude: Iterable[str] = ("新建文件夹",)) -> lis
         # 只判文件在不在，别在这里解析（`pending` 会被很轻的夹具调用）
         if (folder / "manual.svp").is_file():
             continue
-        if any((folder / name).is_file() for name in ("ref.mid", "ref.midi")):
+        if any((folder / name).is_file() for name in ("ref.mid", "ref.midi", "manual.mid", "manual.midi")):
             continue
         names.append(folder.name)
     return names

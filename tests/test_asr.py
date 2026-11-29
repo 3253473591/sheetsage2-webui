@@ -603,3 +603,128 @@ def test_extract_alignment_from_result_preserves_skipped_and_confidence():
     assert words[1][3] == pytest.approx(0.0, abs=1e-3)      # 零宽跳过词置信度为 0，不再丢字
     assert words[2][3] == pytest.approx(0.6, abs=1e-3)
     assert len(phones) == 3
+
+
+def test_is_pure_latin_text():
+    from sheetsage2_webui.asr import _is_pure_latin_text
+
+    assert _is_pure_latin_text("Kiss me ma baby") is True
+    assert _is_pure_latin_text("One spot it's hot") is True
+    assert _is_pure_latin_text("사랑해요 그대") is False
+    assert _is_pure_latin_text("굿밤해 baby 굿밤해") is False
+    assert _is_pure_latin_text("你好 hello") is False
+    assert _is_pure_latin_text("こんにちは baby") is False
+    assert _is_pure_latin_text("123 !?") is False
+
+
+def test_korean_lrc_routes_pure_english_lines_to_tifa_before_qwen(tmp_path, monkeypatch):
+    """韩英混唱 LRC：纯英文行先走 TIFA（en）拿 parts/置信度，释放后再加载 Qwen 对齐韩语行，并按行序合并。"""
+    from types import SimpleNamespace
+    from sheetsage2_webui.asr import AsrConfig, AsrEngine, LyricLine
+
+    events: list[str] = []
+
+    class FakeTifa:
+        def __init__(self, model=None, language="en", precision="16-mixed"):
+            self.language = language
+            events.append(f"tifa_init:{language}")
+
+        def align_many(self, items):
+            events.append(f"tifa_align:{len(items)}")
+            out = []
+            for _clip, text in items:
+                if "fallback" in text:
+                    out.append([])
+                else:
+                    # 模拟英文双音节词返回 parts + confidence
+                    out.append([("baby", 0.2, 0.8, (0.5,), 0.72)])
+            return out
+
+        def release(self):
+            events.append("tifa_release")
+
+    class FakeAligner:
+        def align(self, clip, text, langs):
+            events.append(f"qwen_align:{langs[0]}:{text}")
+            item = SimpleNamespace(text=text, start_time=0.1, end_time=0.7)
+            return [SimpleNamespace(items=[item])]
+
+    monkeypatch.setattr("sheetsage2_webui.tifa_align.TifaAligner", FakeTifa)
+
+    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa"))
+    monkeypatch.setattr(engine, "_tifa_ready", lambda: (True, ""))
+    monkeypatch.setattr(engine, "_qwen_aligner_ready", lambda: True)
+    monkeypatch.setattr(
+        engine, "_extract",
+        lambda audio, sec, target, tifa=False: (target.write_bytes(b"w"), target)[1],
+    )
+
+    def fake_load():
+        events.append("qwen_load")
+        engine._model = SimpleNamespace(forced_aligner=FakeAligner())
+        return engine
+
+    monkeypatch.setattr(engine, "load", fake_load)
+
+    lines = [
+        LyricLine(1.0, "사랑해"),
+        LyricLine(3.0, "Baby"),
+        LyricLine(5.0, "굿밤해 baby"),
+        LyricLine(7.0, "fallback line"),
+    ]
+    run = engine._align_lines_with_qwen_aligner(
+        tmp_path / "song.mp3", lines, language="Korean", workdir=tmp_path / "work"
+    )
+    # TIFA 必须在 Qwen load 之前执行并释放，防止双模型同驻显存
+    assert events.index("tifa_align:2") < events.index("tifa_release") < events.index("qwen_load")
+    # 顺序保持：韩语拆字 -> 英文 TIFA（含 parts/conf） -> 混唱 Qwen -> TIFA 空返回自动兜底 Qwen
+    texts = [c.text for c in run.chars]
+    assert texts[:3] == ["사", "랑", "해"]
+    assert texts[3] == "Baby"
+    assert len(run.chars[3].parts) == 1
+    assert run.chars[3].confidence == pytest.approx(0.72)
+    assert any("fallback" in t for t in texts[4:])
+
+
+def test_asr_auto_mode_handles_english_intro_then_korean_slice(tmp_path, monkeypatch):
+    """自动语种 ASR 遇到英文开头 + 韩文中段的 K-POP，纯英文段走 TIFA，韩文段走 Qwen，不再丢韩文。"""
+    from types import SimpleNamespace
+    from sheetsage2_webui.asr import AlignedChar, AsrConfig, AsrEngine, Section
+
+    tifa_calls: list[tuple[str, str]] = []
+
+    class FakeModel:
+        def __init__(self):
+            self.i = 0
+
+        def transcribe(self, audio, language=None, return_time_stamps=False, max_new_tokens=None):
+            payloads = [
+                ("Never stop", [SimpleNamespace(text="Never", start_time=0.1, end_time=0.5)]),
+                ("사랑해", [SimpleNamespace(text="사랑해", start_time=0.1, end_time=0.7)]),
+                ("Baby come on", [SimpleNamespace(text="Baby", start_time=0.1, end_time=0.6)]),
+            ]
+            txt, stamps = payloads[self.i]
+            self.i += 1
+            return [SimpleNamespace(text=txt, language="Korean", time_stamps=stamps)]
+
+    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa"))
+    engine._model = FakeModel()
+    monkeypatch.setattr(engine, "_tifa_ready", lambda: (True, ""))
+    monkeypatch.setattr(engine, "_qwen_aligner_ready", lambda: True)
+    monkeypatch.setattr(
+        engine, "_extract",
+        lambda audio, sec, target, tifa=False: (target.write_bytes(b"w"), target)[1],
+    )
+
+    def fake_tifa(pending, run, requested, language=None):
+        _clip, txt, off = pending[0]
+        tifa_calls.append((txt, str(language)))
+        return [AlignedChar(txt.split()[0], off + 0.1, off + 0.4, (off + 0.25,), 0.8)]
+
+    monkeypatch.setattr(engine, "_align_with_tifa", fake_tifa)
+
+    secs = [Section(0.0, 5.0), Section(5.0, 10.0), Section(10.0, 15.0)]
+    run = engine.transcribe_sections(tmp_path / "a.mp3", secs, language=None, workdir=tmp_path / "w")
+    assert tifa_calls == [("Never stop", "en"), ("Baby come on", "en")]
+    assert [c.text for c in run.chars] == ["Never", "사", "랑", "해", "Baby"]
+    assert run.chars[0].parts and run.chars[-1].parts
