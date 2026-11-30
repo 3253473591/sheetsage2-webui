@@ -240,3 +240,150 @@
   font-size: 11px;
   color: var(--muted);
 }
+.modal.wide-sm {
+  max-width: 480px;
+}
+.modal-row.active {
+  border-color: var(--primary-b);
+  background: var(--primary-bg, rgba(37, 99, 235, 0.04));
+}
+
+/* 导出弹窗内的速度设置块 */
+.tempo-box {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg-soft, rgba(0, 0, 0, 0.015));
+}
+.tempo-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+.tempo-detected {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: right;
+}
+.tempo-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.seg-pills,
+.scale-pills {
+  display: inline-flex;
+  gap: 4px;
+}
+.pill {
+  padding: 4px 8px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--card);
+  color: var(--text);
+  cursor: pointer;
+}
+.pill:hover {
+  border-color: var(--primary-b);
+  color: var(--primary);
+}
+.pill.on {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+}
+.pill.hint {
+  border-color: var(--warn, #d97706);
+  color: var(--warn, #b45309);
+}
+.tempo-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.tempo-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.tempo-input {
+  width: 92px;
+  padding: 4px 7px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--card);
+  color: var(--text);
+}
+.tempo-suggest {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--primary);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.tempo-notice {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.tempo-notice.info {
+  background: rgba(37, 99, 235, 0.07);
+  color: var(--text);
+}
+.tempo-notice.warn {
+  background: rgba(217, 119, 6, 0.11);
+  color: #92400e;
+}
+.tempo-notice.err {
+  background: rgba(220, 38, 38, 0.09);
+  color: var(--danger);
+}
+.suspect-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.suspect-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--card);
+  border: 1px solid var(--line-soft, var(--line));
+}
+.suspect-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.suspect-bpm {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}

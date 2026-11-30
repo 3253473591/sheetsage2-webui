@@ -49,9 +49,18 @@ SVP_VERSION = "1.9"
 #: 2 = 拍号只写变化点（之前是逐小节抄，SynthV 会在每个小节上面都标一次拍号）。
 #: 3 = 速度：恒速曲只写一条，变速曲折叠相同的相邻点（之前同样逐小节抄）。
 #: 4 = 音符换算改成"起点/终点各自换算 + 同轨不叠音"（之前分开 round 会叠 1 tick）。
-EXPORT_REVISION = 5
+EXPORT_REVISION = 6
 #: 折叠速度点时，"两个 BPM 算同一个速度"的相对容差（0.5%，比网格抖动略大）。
 TEMPO_MERGE_TOLERANCE = 0.005
+#: 导出速度模式：auto（默认，恒速1条/变速逐小节折叠）、segmented（按段落合并）、constant（锁定单一恒速）。
+TEMPO_MODES: tuple[str, ...] = ("auto", "segmented", "constant")
+#: 手动恒速允许的合法 BPM 范围（防手滑输 960 或 0）。
+BPM_MIN = 30.0
+BPM_MAX = 300.0
+#: 允许的全局倍率（不破坏变速结构）。
+BPM_SCALES: tuple[float, ...] = (0.5, 1.0, 2.0)
+#: 判定"疑似半速"的参考阈值（如《巴拉莱卡》57.5 → 115）。
+HALFTIME_BPM_THRESHOLD = 70.0
 PART_LABELS: dict[str, str] = {
     "vocal": "人声轨",
     "instrumental": "乐器轨",
@@ -146,6 +155,261 @@ def _track(project: Mapping[str, Any], track_id: str) -> list[dict[str, Any]]:
 def to_sv_tick(our_tick: float) -> int:
     """我们的 tick（PPQ 1920）→ libresvip 的 tick（480）。"""
     return round(float(our_tick) / PPQ_SCALE)
+
+
+# --------------------------------------------------------------------- 速度覆盖与摘要
+def normalize_tempo_override(
+    *,
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
+) -> dict[str, Any]:
+    """校验并规整速度覆盖参数，确保缓存键与导出逻辑口径一致。"""
+    mode = str(tempo_mode or "auto").strip().lower()
+    if mode not in TEMPO_MODES:
+        raise ValueError(f"未知的速度模式 {tempo_mode!r}；可选 {list(TEMPO_MODES)}")
+
+    try:
+        scale_val = float(bpm_scale if bpm_scale is not None else 1.0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"非法的速度倍率 {bpm_scale!r}") from exc
+    matched_scale = next((s for s in BPM_SCALES if abs(scale_val - s) < 1e-6), None)
+    if matched_scale is None:
+        raise ValueError(f"不支持的速度倍率 {bpm_scale}；可选 {list(BPM_SCALES)}")
+
+    bpm_val: float | None = None
+    if mode == "constant":
+        if manual_bpm is None:
+            raise ValueError("锁定恒速模式需要提供 manual_bpm")
+        try:
+            bpm_val = round(float(manual_bpm), 3)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"非法的 BPM 值 {manual_bpm!r}") from exc
+        if not (BPM_MIN <= bpm_val <= BPM_MAX):
+            raise ValueError(f"BPM 必须在 {int(BPM_MIN)}–{int(BPM_MAX)} 之间（收到 {bpm_val}）")
+        # 锁定恒速模式下 manual_bpm 本身就是最终目标速度，不再叠加 bpm_scale
+        matched_scale = 1.0
+
+    return {
+        "tempo_mode": mode,
+        "bpm_scale": matched_scale,
+        "manual_bpm": bpm_val,
+    }
+
+
+def _collapsed_measure_tempos(measures: Sequence[Mapping[str, Any]]) -> list[tuple[int, float]]:
+    """逐小节速度表折叠相邻近似点，返回 `[(our_tick, bpm), ...]`。"""
+    out: list[tuple[int, float]] = []
+    seen: set[int] = set()
+    last: float | None = None
+    for row in measures:
+        bpm = row.get("bpm")
+        if not bpm:
+            continue
+        tick = int(row.get("tick_start") or 0)
+        if tick in seen:
+            continue
+        seen.add(tick)
+        value = float(bpm)
+        if last is not None and abs(value - last) <= TEMPO_MERGE_TOLERANCE * last:
+            continue
+        out.append((tick, round(value, 4)))
+        last = value
+    return out
+
+
+def _segmented_tempos(timeline_block: Mapping[str, Any]) -> list[tuple[int, float]]:
+    """按段落 `tempo_map` 提取速度点，返回 `[(our_tick, bpm), ...]`。"""
+    tempo_map = timeline_block.get("tempo_map") or []
+    out: list[tuple[int, float]] = []
+    seen: set[int] = set()
+    last: float | None = None
+    for entry in tempo_map:
+        bpm = float(entry.get("bpm") or 0.0)
+        if bpm <= 0:
+            continue
+        tick = int(entry.get("tick") or 0)
+        if tick in seen:
+            continue
+        seen.add(tick)
+        if last is not None and abs(bpm - last) <= TEMPO_MERGE_TOLERANCE * last:
+            continue
+        out.append((tick, round(bpm, 4)))
+        last = bpm
+    if not out:
+        return _collapsed_measure_tempos(timeline_block.get("measures") or [])
+    return out
+
+
+def tempo_info(project: Mapping[str, Any]) -> dict[str, Any]:
+    """供导出弹窗与批量打包使用的速度摘要信息。"""
+    timeline_block = project.get("timeline") or {}
+    measures = timeline_block.get("measures") or []
+    tempo_map = timeline_block.get("tempo_map") or []
+    duration = float(project.get("duration_seconds") or 0.0)
+    if duration <= 0 and measures:
+        duration = float(measures[-1].get("end") or 0.0)
+
+    segments: list[dict[str, Any]] = []
+    for index, entry in enumerate(tempo_map):
+        bpm = float(entry.get("bpm") or 0.0)
+        if bpm <= 0:
+            continue
+        start_sec = float(entry.get("start_seconds") or 0.0)
+        next_start = (
+            float(tempo_map[index + 1].get("start_seconds") or duration)
+            if index + 1 < len(tempo_map) else duration
+        )
+        segments.append({
+            "start_seconds": round(start_sec, 3),
+            "end_seconds": round(max(start_sec, next_start), 3),
+            "bpm": round(bpm, 3),
+            "beats": int(entry.get("beats") or 0),
+        })
+
+    if not segments and measures:
+        collapsed = _collapsed_measure_tempos(measures)
+        if collapsed:
+            segments.append({
+                "start_seconds": 0.0,
+                "end_seconds": round(duration, 3),
+                "bpm": round(collapsed[0][1], 3),
+                "beats": 0,
+            })
+
+    bpms = [seg["bpm"] for seg in segments]
+    constant = len(segments) <= 1
+    primary_bpm: float | None = None
+    if segments:
+        # 优先取拍数最多（或时长最长）的主段速度作为基准
+        dominant = max(
+            segments,
+            key=lambda s: (s["beats"], s["end_seconds"] - s["start_seconds"]),
+        )
+        primary_bpm = dominant["bpm"]
+
+    min_bpm = min(bpms) if bpms else None
+    max_bpm = max(bpms) if bpms else None
+    exact_points = 1 if len(tempo_map) == 1 else len(_collapsed_measure_tempos(measures))
+    segmented_points = len(_segmented_tempos(timeline_block))
+
+    halftime_hint: float | None = None
+    if primary_bpm is not None and primary_bpm < HALFTIME_BPM_THRESHOLD:
+        halftime_hint = round(primary_bpm * 2.0, 2)
+
+    # 若识别结果存在微幅抖动（非单点，但全曲速度跨度 <= 3%），给出取整恒速建议
+    suggested_constant: float | None = None
+    if primary_bpm is not None:
+        if constant:
+            rounded = float(round(primary_bpm))
+            if abs(primary_bpm - rounded) >= 0.05:
+                suggested_constant = rounded
+        elif min_bpm and max_bpm and (max_bpm - min_bpm) / primary_bpm <= 0.03:
+            suggested_constant = float(round(primary_bpm))
+
+    return {
+        "constant": constant,
+        "bpm": primary_bpm,
+        "min_bpm": min_bpm,
+        "max_bpm": max_bpm,
+        "segments": segments,
+        "exact_points": exact_points,
+        "segmented_points": segmented_points,
+        "halftime_hint": halftime_hint,
+        "suggested_constant": suggested_constant,
+    }
+
+
+def _first_bar_anchor(measures: Sequence[Mapping[str, Any]]) -> tuple[int, float]:
+    """返回 `(bar1_tick, bar1_sec)`：弱起之后的第 1 小节起点（无弱起则为第 0 小节起点）。"""
+    if not measures:
+        return 0, 0.0
+    first = measures[0]
+    if len(measures) > 1 and bool(first.get("is_pickup")):
+        second = measures[1]
+        return int(second.get("tick_start") or first.get("tick_end") or 0), float(second.get("start") or first.get("end") or 0.0)
+    return int(first.get("tick_start") or 0), float(first.get("start") or 0.0)
+
+
+def _synth_tick_to_sec(tick: float, measures: Sequence[Mapping[str, Any]], ppq: int = 1920) -> float:
+    """当小节表缺少 `start`/`end` 秒数（如极简测试样例）时，用 `bpm` 积分换算秒。"""
+    if not measures:
+        return 0.0
+    cursor_sec = 0.0
+    last_bpm = 120.0
+    for row in measures:
+        t0 = float(row.get("tick_start") or 0)
+        t1 = float(row.get("tick_end") or t0)
+        bpm = float(row.get("bpm") or last_bpm)
+        if bpm <= 0:
+            bpm = last_bpm
+        last_bpm = bpm
+        span_ticks = t1 - t0
+        if span_ticks <= 0:
+            continue
+        if tick <= t1:
+            return cursor_sec + (tick - t0) / ppq * (60.0 / bpm)
+        cursor_sec += span_ticks / ppq * (60.0 / bpm)
+    last_end = float(measures[-1].get("tick_end") or 0)
+    return cursor_sec + (tick - last_end) / ppq * (60.0 / last_bpm)
+
+
+def _make_tick_mapper(
+    timeline_block: Mapping[str, Any],
+    timeline: Timeline,
+    *,
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
+):
+    """构造 `(note_window_fn, sec_to_sv_tick_fn, scale_our_tick_fn)`。
+
+    - `auto` / `segmented` + `bpm_scale == 1.0`：原样换算（零改动）。
+    - `auto` / `segmented` + `bpm_scale != 1.0`：以第 1 小节为锚点按倍率缩放 tick，
+      保持 bar 1 对齐与真实音频时长不变。
+    - `constant`（`manual_bpm`）：保持音符真实秒数不变，按单一恒定速度重新映射到 tick 网格。
+    """
+    measures = timeline_block.get("measures") or []
+    ppq = int(timeline.ppq or 1920)
+    anchor_tick, anchor_sec = _first_bar_anchor(measures)
+    has_real_secs = any(m.seconds > 0 for m in timeline.measures)
+    if not has_real_secs and measures:
+        anchor_sec = _synth_tick_to_sec(anchor_tick, measures, ppq)
+
+    def scale_our_tick(our_tick: float) -> float:
+        if tempo_mode == "constant" and manual_bpm is not None:
+            sec = timeline.tick_to_sec(our_tick) if has_real_secs else _synth_tick_to_sec(our_tick, measures, ppq)
+            return max(0.0, anchor_tick + (sec - anchor_sec) * (manual_bpm / 60.0) * ppq)
+        if abs(bpm_scale - 1.0) < 1e-9:
+            return float(our_tick)
+        return max(0.0, anchor_tick + (float(our_tick) - anchor_tick) * bpm_scale)
+
+    def note_window(raw: Mapping[str, Any]) -> tuple[int, int]:
+        if tempo_mode == "constant" and manual_bpm is not None:
+            if raw.get("start_sec") is not None and raw.get("end_sec") is not None:
+                s0, s1 = float(raw["start_sec"]), float(raw["end_sec"])
+            else:
+                t0 = float(raw.get("tick") or 0)
+                t1 = t0 + float(raw.get("dur") or 0)
+                if has_real_secs:
+                    s0, s1 = timeline.tick_to_sec(t0), timeline.tick_to_sec(t1)
+                else:
+                    s0 = _synth_tick_to_sec(t0, measures, ppq)
+                    s1 = _synth_tick_to_sec(t1, measures, ppq)
+            nt0 = max(0.0, anchor_tick + (s0 - anchor_sec) * (manual_bpm / 60.0) * ppq)
+            nt1 = max(0.0, anchor_tick + (s1 - anchor_sec) * (manual_bpm / 60.0) * ppq)
+            return to_sv_tick(nt0), to_sv_tick(nt1)
+        t0 = float(raw.get("tick") or 0)
+        t1 = t0 + float(raw.get("dur") or 0)
+        return to_sv_tick(scale_our_tick(t0)), to_sv_tick(scale_our_tick(t1))
+
+    def sec_to_sv_tick(sec: float) -> int:
+        if tempo_mode == "constant" and manual_bpm is not None:
+            nt = max(0.0, anchor_tick + (sec - anchor_sec) * (manual_bpm / 60.0) * ppq)
+            return to_sv_tick(nt)
+        return to_sv_tick(scale_our_tick(timeline.sec_to_tick(sec)))
+
+    return note_window, sec_to_sv_tick, scale_our_tick
 
 
 # --------------------------------------------------------------------- 和弦拆轨
@@ -253,7 +517,8 @@ def sv_language(language: str) -> str:
 
 
 # --------------------------------------------------------------------- 编码
-def _meter_list(timeline_block: Mapping[str, Any], api: Mapping[str, Any]) -> list[Any]:
+def _meter_list(timeline_block: Mapping[str, Any], api: Mapping[str, Any], *,
+                bpm_scale: float = 1.0, tempo_mode: str = "auto") -> list[Any]:
     """拍号：第 0 条是**前置小节**（bar 0），真正的小节从 bar_index=1 起。
 
     我们的第一小节（弱起）就是那个 bar 0；它的长度由 `bar_length()` 决定
@@ -276,52 +541,70 @@ def _meter_list(timeline_block: Mapping[str, Any], api: Mapping[str, Any]) -> li
         denominator = int(row.get("denominator") or 4)
         if (numerator, denominator) == last:            # 和上一条一样 -> 不是变化点
             continue
-        meters.append(TimeSignature(bar_index=index,
-                                    numerator=numerator, denominator=denominator))
+        # 若在 auto/segmented 下做了整体倍速/半速，bar 1 之后的转拍号小节号同步缩放
+        if tempo_mode != "constant" and abs(bpm_scale - 1.0) > 1e-6 and index > 1:
+            bar_idx = max(1, 1 + round((index - 1) * bpm_scale))
+        else:
+            bar_idx = index
+        if meters and meters[-1].bar_index == bar_idx:
+            meters[-1] = TimeSignature(bar_index=bar_idx,
+                                       numerator=numerator, denominator=denominator)
+        else:
+            meters.append(TimeSignature(bar_index=bar_idx,
+                                        numerator=numerator, denominator=denominator))
         last = (numerator, denominator)
     return meters
 
 
-def _tempo_list(timeline_block: Mapping[str, Any], api: Mapping[str, Any]) -> list[Any]:
+def _tempo_list(
+    timeline_block: Mapping[str, Any],
+    api: Mapping[str, Any],
+    *,
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
+    scale_our_tick: Any = None,
+) -> list[Any]:
     """速度：位置用我们的 tick ÷4。
 
-    **恒速曲只写一条**（`timeline.tempo_map` 只有一段时）。逐小节那张 `tempo_map_exact`
-    在恒速曲上其实是**同一个速度加一点网格抖动**（《光芒》86 小节里只有 103.896 / 104.348
-    两个值来回跳，外加弱起与末小节的碎片值 111.1 / 244.1），照抄进去 SV 会在**每个小节**
-    上都标一次速度（实测 45s 版：文件里 20 条）。所以恒速曲写一条，值就是界面上报的那个 BPM。
-    代价：整首播完与原曲差 0.4%~1.8%（实测三首恒速曲 1.09 / 1.28 / −3.34 秒）——
-    逐小节的精确表仍在 `project.json` 里，需要严格对齐时用它。
-
-    变速曲保留逐小节的精确表（那里的每个点都是真的变化），只把数值相同的相邻点折叠掉。
+    - `auto`（默认）：恒速曲只写一条；变速曲保留逐小节精确表并折叠相邻近似点。
+    - `segmented`：按段落 `tempo_map` 写入（《巴拉莱卡》10→2 点、《皮囊》109→3 点）。
+    - `constant`：强制全曲单一恒定速度 `manual_bpm`（音符已在上游按秒重排）。
+    - `bpm_scale`（`0.5` / `1.0` / `2.0`）：在 `auto` / `segmented` 下整体缩放 BPM 与位置。
     """
     SongTempo = api["SongTempo"]
     measures = timeline_block.get("measures") or []
     tempo_map = timeline_block.get("tempo_map") or []
 
-    if len(tempo_map) == 1:                          # 恒速：一条到底
+    if tempo_mode == "constant" and manual_bpm is not None:
+        anchor_tick, _ = _first_bar_anchor(measures)
+        return [SongTempo(position=to_sv_tick(anchor_tick), bpm=round(float(manual_bpm), 4))]
+
+    def map_pos(our_tick: float) -> int:
+        if scale_our_tick is not None:
+            return to_sv_tick(scale_our_tick(our_tick))
+        return to_sv_tick(our_tick)
+
+    if tempo_mode == "segmented":
+        pairs = _segmented_tempos(timeline_block)
+    elif len(tempo_map) == 1:                          # auto + 恒速：一条到底
         first = tempo_map[0]
         bpm = float(first.get("bpm") or 0.0)
         if bpm > 0:
-            return [SongTempo(position=to_sv_tick(first.get("tick") or 0),
-                              bpm=round(bpm, 4))]
+            pairs = [(int(first.get("tick") or 0), round(bpm, 4))]
+        else:
+            pairs = _collapsed_measure_tempos(measures)
+    else:
+        pairs = _collapsed_measure_tempos(measures)
 
     out: list[Any] = []
     seen: set[int] = set()
-    last: float | None = None
-    for row in measures:
-        bpm = row.get("bpm")
-        if not bpm:
+    for tick, bpm in pairs:
+        pos = map_pos(tick)
+        if pos in seen:
             continue
-        position = to_sv_tick(row.get("tick_start") or 0)
-        if position in seen:
-            continue
-        seen.add(position)
-        value = float(bpm)
-        # 和上一条相差在 TEMPO_MERGE_TOLERANCE 以内就当没变（跟拍号折叠一个道理）
-        if last is not None and abs(value - last) <= TEMPO_MERGE_TOLERANCE * last:
-            continue
-        out.append(SongTempo(position=position, bpm=round(value, 4)))
-        last = value
+        seen.add(pos)
+        out.append(SongTempo(position=pos, bpm=round(bpm * bpm_scale, 4)))
     return out
 
 
@@ -339,7 +622,10 @@ def to_sv_window(raw: Mapping[str, Any]) -> tuple[int, int]:
     return start, end
 
 
-def _note_rows(notes: Iterable[Mapping[str, Any]]) -> tuple[list[tuple[int, int, Mapping]], dict]:
+def _note_rows(
+    notes: Iterable[Mapping[str, Any]],
+    window_fn: Any = to_sv_window,
+) -> tuple[list[tuple[int, int, Mapping]], dict]:
     """把音符排好、**保证 SV 域里一轨不叠音**，返回 `(行, 统计)`。
 
     规则（和和弦那条路一个道理，SVP 一轨是单声部的）：
@@ -350,7 +636,7 @@ def _note_rows(notes: Iterable[Mapping[str, Any]]) -> tuple[list[tuple[int, int,
     """
     rows: list[tuple[int, int, Mapping[str, Any]]] = []
     for raw in notes:
-        start, end = to_sv_window(raw)
+        start, end = window_fn(raw)
         if end <= start:
             continue
         rows.append((start, end, raw))
@@ -377,7 +663,9 @@ def _note_rows(notes: Iterable[Mapping[str, Any]]) -> tuple[list[tuple[int, int,
 
 def _note_objects(notes: Iterable[Mapping[str, Any]], *, language: str,
                   api: Mapping[str, Any],
-                  stats: dict | None = None) -> list[Any]:
+                  stats: dict | None = None,
+                  window_fn: Any = to_sv_window,
+                  max_continuation_gap: int = CONTINUATION_MAX_GAP) -> list[Any]:
     """音符 → libresvip 的 `Note`（**顺手保证同轨不叠音**，见 `_note_rows`）。
 
     没分到字的音**不再一律填占位音节**，按"能不能续上一个字"分两种：
@@ -395,7 +683,7 @@ def _note_objects(notes: Iterable[Mapping[str, Any]], *, language: str,
     """
     Note = api["Note"]
     filler = filler_lyric(language)
-    rows, adjustments = _note_rows(notes)
+    rows, adjustments = _note_rows(notes, window_fn=window_fn)
     if stats is not None:
         for key, value in adjustments.items():
             stats[key] = stats.get(key, 0) + value
@@ -413,7 +701,7 @@ def _note_objects(notes: Iterable[Mapping[str, Any]], *, language: str,
         # SynthV 两个都认——人工修的《The Phoenix》里就是 `lighting - +` / `running + -`
         # 混着写的。所以这里原样保留，不再把 `+` 压成 `-`。
         # （旧工程里英文的 `+` 一律表示"延长"，重跑一次歌词即可对齐新含义。）
-        if head_alive and (prev_end is None or start - prev_end > CONTINUATION_MAX_GAP):
+        if head_alive and (prev_end is None or start - prev_end > max_continuation_gap):
             head_alive = False          # 链条断了：休止之后是新的开始
         if not lyric:
             if head_alive:
@@ -436,18 +724,47 @@ def _note_objects(notes: Iterable[Mapping[str, Any]], *, language: str,
 
 
 def _chord_note_objects(voice: Sequence[Mapping[str, Any]], timeline: Timeline, *,
-                        language: str, api: Mapping[str, Any]) -> list[Any]:
+                        language: str, api: Mapping[str, Any],
+                        sec_to_sv_tick: Any = None) -> list[Any]:
     Note = api["Note"]
     filler = filler_lyric(language)
     out: list[Any] = []
     for raw in voice:
-        start = to_sv_tick(timeline.sec_to_tick(float(raw.get("start") or 0.0)))
-        end = to_sv_tick(timeline.sec_to_tick(float(raw.get("end") or 0.0)))
+        s0 = float(raw.get("start") or 0.0)
+        s1 = float(raw.get("end") or 0.0)
+        if sec_to_sv_tick is not None:
+            start, end = sec_to_sv_tick(s0), sec_to_sv_tick(s1)
+        else:
+            start = to_sv_tick(timeline.sec_to_tick(s0))
+            end = to_sv_tick(timeline.sec_to_tick(s1))
         if end <= start:
             continue
         out.append(Note(start_pos=start, length=end - start,
                         key_number=int(raw.get("pitch") or 60), lyric=filler))
     return out
+
+
+def _tempo_summary_text(tempos: Sequence[Any], tempo_override: Mapping[str, Any]) -> str:
+    """生成一句话速度摘要（写进导出统计与批量 `_manifest.json`）。"""
+    bpms = [round(float(t.bpm), 2) for t in tempos]
+    if not bpms:
+        return "—"
+    if len(bpms) == 1:
+        text = f"{bpms[0]:g} BPM"
+    else:
+        text = f"{min(bpms):g}–{max(bpms):g} BPM ({len(bpms)}点)"
+    scale = float(tempo_override.get("bpm_scale") or 1.0)
+    mode = str(tempo_override.get("tempo_mode") or "auto")
+    tags: list[str] = []
+    if mode == "constant":
+        tags.append("恒速锁定")
+    elif mode == "segmented":
+        tags.append("按段规整")
+    if abs(scale - 2.0) < 1e-6:
+        tags.append("×2")
+    elif abs(scale - 0.5) < 1e-6:
+        tags.append("÷2")
+    return f"{text} ({' · '.join(tags)})" if tags else text
 
 
 def build_svp(
@@ -456,19 +773,35 @@ def build_svp(
     parts: Sequence[str] = DEFAULT_PARTS,
     options: Mapping[str, Any] | None = None,
     version: str = "1.9",
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """编一个 `.svp`，返回 `(文件字节, 统计)`。
 
     `parts` 是 `SVP_PARTS` 的子集；`options` 是工程的 `job.options`
-    （用里面的 `language`）。
+    （用里面的 `language`）。`tempo_mode` / `bpm_scale` / `manual_bpm` 控制导出速度。
     """
     api = _require_libresvip()
+    override = normalize_tempo_override(
+        tempo_mode=tempo_mode, bpm_scale=bpm_scale, manual_bpm=manual_bpm,
+    )
     out_dir = Path(out_dir)
     project = load_project(out_dir)
     timeline = _timeline(project)
     timeline_block = project.get("timeline") or {}
     options = dict(options or {})
     language = resolve_language(options, out_dir)
+
+    note_window, sec_to_sv_tick, scale_our_tick = _make_tick_mapper(
+        timeline_block,
+        timeline,
+        tempo_mode=override["tempo_mode"],
+        bpm_scale=override["bpm_scale"],
+        manual_bpm=override["manual_bpm"],
+    )
+    # 休止阈值按倍率等比缩放（×2 后同样时长占两倍 tick，不应把原本连贯的延音切断）
+    gap_limit = max(1, round(CONTINUATION_MAX_GAP * override["bpm_scale"]))
 
     wanted = [key for key in SVP_PARTS if key in set(parts)]
     tracks: list[Any] = []
@@ -478,7 +811,8 @@ def build_svp(
 
     if "vocal" in wanted:
         notes = _note_objects(_track(project, "vocal"), language=language, api=api,
-                              stats=adjust)
+                              stats=adjust, window_fn=note_window,
+                              max_continuation_gap=gap_limit)
         if notes:
             tracks.append(api["SingingTrack"](title="人声", ai_singer_name="",
                                               note_list=notes))
@@ -487,7 +821,8 @@ def build_svp(
 
     if "instrumental" in wanted:
         notes = _note_objects(_track(project, "instrumental"), language=language, api=api,
-                              stats=adjust)
+                              stats=adjust, window_fn=note_window,
+                              max_continuation_gap=gap_limit)
         if notes:
             tracks.append(api["SingingTrack"](title="乐器", ai_singer_name="",
                                               note_list=notes))
@@ -498,7 +833,8 @@ def build_svp(
     if "chords" in wanted:
         voices = chord_voices(chord_notes(out_dir))
         for index, voice in enumerate(voices, start=1):
-            notes = _chord_note_objects(voice, timeline, language=language, api=api)
+            notes = _chord_note_objects(voice, timeline, language=language, api=api,
+                                        sec_to_sv_tick=sec_to_sv_tick)
             if not notes:
                 continue
             # 第 1 轨是低音（`chord_voices` 按音高从低到高分配）
@@ -511,10 +847,22 @@ def build_svp(
     if not tracks:
         raise ValueError("选中的内容里没有音符，导不出 SVP")
 
+    song_tempos = _tempo_list(
+        timeline_block,
+        api,
+        tempo_mode=override["tempo_mode"],
+        bpm_scale=override["bpm_scale"],
+        manual_bpm=override["manual_bpm"],
+        scale_our_tick=scale_our_tick,
+    )
     sv_project = api["Project"](
         version="",
-        song_tempo_list=_tempo_list(timeline_block, api),
-        time_signature_list=_meter_list(timeline_block, api),
+        song_tempo_list=song_tempos,
+        time_signature_list=_meter_list(
+            timeline_block, api,
+            bpm_scale=override["bpm_scale"],
+            tempo_mode=override["tempo_mode"],
+        ),
         track_list=tracks,
     )
     language_option = api["LanguageOption"]
@@ -540,6 +888,11 @@ def build_svp(
 
     stats["bytes"] = len(payload)
     stats["version"] = str(version)
+    stats["tempo_mode"] = override["tempo_mode"]
+    stats["bpm_scale"] = override["bpm_scale"]
+    stats["manual_bpm"] = override["manual_bpm"]
+    stats["tempo_points"] = len(song_tempos)
+    stats["tempo_summary"] = _tempo_summary_text(song_tempos, override)
     if any(adjust.values()):
         stats["warnings"] = [
             "为了让 SVP 里同一条轨不叠音，导的时候挪了/截了/丢了几个音："
@@ -551,8 +904,16 @@ def build_svp(
     return payload, stats
 
 
-def cache_key(parts: Sequence[str], version: str, options: Mapping[str, Any],
-              rev: int = 0) -> str:
+def cache_key(
+    parts: Sequence[str],
+    version: str,
+    options: Mapping[str, Any],
+    rev: int = 0,
+    *,
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
+) -> str:
     """同一个选择复用同一份 `.svp`（文件落在工程根目录的 `export/` 下）。
 
     键里带 `EXPORT_REVISION`：改了编码逻辑（比如"拍号只写变化点"）就让老缓存作废，
@@ -561,9 +922,15 @@ def cache_key(parts: Sequence[str], version: str, options: Mapping[str, Any],
     键里还带 `rev`（工程的**产物版本戳** `Job.artifacts_rev`）：重跑过扒谱/歌词之后，
     即使导出选择一模一样，也必须重新生成——不然用户拖进 SynthV 的会是上一版结果。
     """
+    override = normalize_tempo_override(
+        tempo_mode=tempo_mode, bpm_scale=bpm_scale, manual_bpm=manual_bpm,
+    )
     raw = json.dumps({"parts": list(parts), "version": version, "rev": EXPORT_REVISION,
                       "artifacts_rev": int(rev),
-                      "language": options.get("language") or ""},
+                      "language": options.get("language") or "",
+                      "tempo_mode": override["tempo_mode"],
+                      "bpm_scale": override["bpm_scale"],
+                      "manual_bpm": override["manual_bpm"]},
                      ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 

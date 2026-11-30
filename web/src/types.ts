@@ -148,12 +148,61 @@ export interface ExportPart {
   detail?: string
 }
 
+export type TempoExportMode = 'auto' | 'segmented' | 'constant'
+
+export interface TempoSegmentSummary {
+  start_seconds: number
+  end_seconds: number
+  bpm: number
+  beats: number
+}
+
+export interface TempoExportPrefs {
+  tempo_mode: TempoExportMode
+  bpm_scale: number
+  manual_bpm: number | null
+}
+
+export interface ExportTempoInfo {
+  constant: boolean
+  bpm: number | null
+  min_bpm: number | null
+  max_bpm: number | null
+  segments: TempoSegmentSummary[]
+  exact_points: number
+  segmented_points: number
+  halftime_hint: number | null
+  suggested_constant: number | null
+  prefs?: TempoExportPrefs
+}
+
 /** 导出弹窗的全部数据。 */
 export interface ExportOptions {
   name: string
   parts: ExportPart[]
   defaults: string[]
+  tempo?: ExportTempoInfo
   svp: { available: boolean; version: string; hint: string }
+}
+
+/** 批量打包弹窗的预览数据（`GET /api/exports/batch/preview`）。 */
+export interface BatchExportPreviewItem {
+  id: string
+  name: string
+  available: boolean
+  tempo: ExportTempoInfo | null
+}
+
+export interface BatchExportPreview {
+  items: BatchExportPreviewItem[]
+  summary: {
+    total: number
+    available: number
+    constant: number
+    variable: number
+    halftime_suspects: number
+    customized: number
+  }
 }
 
 /** 耗时预估（G20）：`stages.{phase}.eta`。`null` = 还不知道音频多长，界面就不显示。 */
@@ -452,6 +501,15 @@ export interface JobBatch {
   expected_total?: number
 }
 
+/** 批量表行内露出的轻量速度摘要（来自后端 `Job._tempo_row`）。 */
+export interface TempoRowSummary {
+  bpm: number
+  constant: boolean
+  segments: number
+  stable_tempos: number[]
+  halftime: boolean
+}
+
 /** `GET /api/jobs?view=rows` 的一行：**轻量投影**（不含产物清单与 LRC 全文）。 */
 export interface JobRow {
   id: string
@@ -470,6 +528,8 @@ export interface JobRow {
   audio_seconds: number | null
   /** 有没有官方歌词（只看有没有，不解析全文） */
   has_lrc: boolean
+  /** 扒谱完成后露出的轻量速度摘要（恒速/变速/疑似半速）。 */
+  tempo?: TempoRowSummary | null
   stages: Record<PhaseKey, StageRow>
 }
 

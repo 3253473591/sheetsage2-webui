@@ -13,6 +13,7 @@
 import type {
   BackupSummary,
   BatchDetail,
+  BatchExportPreview,
   BatchInfo,
   BatchScan,
   EnvInfo,
@@ -25,6 +26,7 @@ import type {
   Lanes,
   Peaks,
   PhaseKey,
+  TempoExportPrefs,
   TrashEntry,
 } from './types'
 
@@ -224,10 +226,23 @@ export function bundleUrl(id: string): string {
 /**
  * 导出 SVP（Synthesizer V Studio 工程，带变速与歌词）。
  * `parts` 是下载弹窗里勾的内容，默认只有人声（`vocal`）。
+ * `tempo` 是可选的速度覆盖参数（模式 / 倍率 / 手动恒速 BPM）。
  */
-export function svpUrl(id: string, parts: string[] = []): string {
-  const query = parts.length ? `&parts=${encodeURIComponent(parts.join(','))}` : ''
-  return `${BASE}/jobs/${encodeURIComponent(id)}/download?kind=svp${query}`
+export function svpUrl(
+  id: string,
+  parts: string[] = [],
+  tempo?: Partial<TempoExportPrefs>,
+): string {
+  const params = new URLSearchParams({ kind: 'svp' })
+  if (parts.length) params.set('parts', parts.join(','))
+  if (tempo?.tempo_mode) params.set('tempo_mode', tempo.tempo_mode)
+  if (tempo?.bpm_scale !== undefined && tempo.bpm_scale !== null) {
+    params.set('bpm_scale', String(tempo.bpm_scale))
+  }
+  if (tempo?.tempo_mode === 'constant' && tempo.manual_bpm !== undefined && tempo.manual_bpm !== null) {
+    params.set('manual_bpm', String(tempo.manual_bpm))
+  }
+  return `${BASE}/jobs/${encodeURIComponent(id)}/download?${params.toString()}`
 }
 
 /** 下载弹窗的数据源：哪几组能导、各多少个音、会占几轨。 */
@@ -470,11 +485,30 @@ export async function resumeQueue(): Promise<boolean> {
   return body.paused
 }
 
+/** 批量打包弹窗的预览数据（速度概况、疑似半速项、已保存单首偏好）。 */
+export function fetchBatchExportPreview(ids: string[]): Promise<BatchExportPreview> {
+  const query = new URLSearchParams({ ids: ids.join(',') })
+  return getJson<BatchExportPreview>(`/exports/batch/preview?${query.toString()}`)
+}
+
 /** 批量下载地址：一次把多个工程打成 zip（`_manifest.json` 里记着跳过的那几首）。 */
-export function batchExportUrl(ids: string[], kind: 'svp' | 'files' = 'svp',
-                               parts: string[] = []): string {
+export function batchExportUrl(
+  ids: string[],
+  kind: 'svp' | 'files' = 'svp',
+  parts: string[] = [],
+  options?: { tempo_mode?: 'auto' | 'segmented'; scale_overrides?: Record<string, number> },
+): string {
   const query = new URLSearchParams({ ids: ids.join(','), kind })
   if (parts.length) query.set('parts', parts.join(','))
+  if (options?.tempo_mode && options.tempo_mode !== 'auto') {
+    query.set('tempo_mode', options.tempo_mode)
+  }
+  if (options?.scale_overrides) {
+    const pairs = Object.entries(options.scale_overrides)
+      .filter(([, scale]) => scale !== 1)
+      .map(([jobId, scale]) => `${jobId}:${scale}`)
+    if (pairs.length) query.set('scale_ids', pairs.join(','))
+  }
   return `${BASE}/exports/batch?${query.toString()}`
 }
 

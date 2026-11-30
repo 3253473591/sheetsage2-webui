@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import AppSidebar from '@/components/AppSidebar.vue'
 import BatchDialog from '@/components/BatchDialog.vue'
+import BatchExportDialog from '@/components/BatchExportDialog.vue'
 import BatchView from '@/components/BatchView.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import LogDrawer from '@/components/LogDrawer.vue'
@@ -71,7 +72,6 @@ const {
   togglePause: toggleBatchPause,
   stop: stopBatch,
   retryFailed: retryFailedBatch,
-  exportUrl: batchExportUrl,
   openJob: openBatchJob,
   scan: scanBatchDir,
   start: startBatch,
@@ -163,10 +163,18 @@ function showError(message: string): void {
   error.value = message
 }
 
-/** 打包下载整批（浏览器直接下 zip；文件名和清单由后端给）。 */
+/** 批量打包确认弹窗（全局速度策略 + 疑似半速一键 ×2）。 */
+const showBatchExport = ref(false)
+const batchExportIds = computed(() =>
+  (activeBatch.value?.rows ?? [])
+    .filter((row) => row.state === 'done')
+    .map((row) => row.id),
+)
+
+/** 打开批量打包确认弹窗（不再无脑直接下 zip）。 */
 function downloadBatch(): void {
-  const url = batchExportUrl()
-  if (url) window.location.href = url
+  if (!batchExportIds.value.length) return
+  showBatchExport.value = true
 }
 
 function auto(): void {
@@ -487,6 +495,13 @@ function toggleTheme(): void {
         const id = await startBatch(payload)
         if (id) showBatchDialog = false
       }"
+    />
+
+    <BatchExportDialog
+      v-if="showBatchExport && activeBatch"
+      :job-ids="batchExportIds"
+      :batch-title="activeBatch.batch.title"
+      @close="showBatchExport = false"
     />
 
     <ConfirmDialog

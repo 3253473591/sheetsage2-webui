@@ -98,6 +98,42 @@ function elapsed(row: JobRow): string {
 function elapsedTotal(): string {
   return formatSpan(stats.value.elapsedSeconds)
 }
+
+function fmtBpm(value: number): string {
+  return String(Number(value.toFixed(1)))
+}
+
+/** 行内 BPM 展示：恒速直接给数字，变速给 `首→尾` 或区间，疑似半速标黄。 */
+function tempoCell(row: JobRow): { text: string; title: string; tone: 'idle' | 'ok' | 'var' | 'warn' } {
+  const t = row.tempo
+  if (!t || !t.bpm) return { text: '—', title: '尚未识别速度', tone: 'idle' }
+  if (t.constant) {
+    const label = fmtBpm(t.bpm)
+    if (t.halftime) {
+      return {
+        text: label,
+        title: `恒速 ${label} BPM（速度偏低，可能为半速；导出时可一键 ×2）`,
+        tone: 'warn',
+      }
+    }
+    return { text: label, title: `恒速 · ${label} BPM`, tone: 'ok' }
+  }
+  const list = t.stable_tempos.length >= 2 ? t.stable_tempos : [t.bpm]
+  let text: string
+  if (list.length >= 2) {
+    const shown = list.slice(0, 3).map((v) => (list.length >= 3 ? String(Math.round(v)) : fmtBpm(v)))
+    text = shown.join('→') + (list.length > 3 ? '…' : '')
+  } else {
+    text = `${fmtBpm(t.bpm)}·${t.segments}段`
+  }
+  const chain = list.map(fmtBpm).join(' → ')
+  const suffix = t.halftime ? '（速度偏低，可能为半速；打包/导出时可一键 ×2）' : ''
+  return {
+    text,
+    title: `变速 · ${t.segments} 段（${chain} BPM）${suffix}`,
+    tone: t.halftime ? 'warn' : 'var',
+  }
+}
 </script>
 
 <template>
@@ -155,7 +191,7 @@ function elapsedTotal(): string {
 
   <section class="card btable">
     <div class="btable-head">
-      <div class="no">#</div><div>歌名</div><div>时长</div>
+      <div class="no">#</div><div>歌名</div><div>时长</div><div>BPM</div>
       <div>扒谱</div><div>歌词</div><div class="right">用时</div><div class="right">操作</div>
     </div>
     <div class="btable-body">
@@ -173,6 +209,9 @@ function elapsedTotal(): string {
           <small v-if="row.state === 'failed'" :title="rowError(row)">{{ rowError(row) }}</small>
         </div>
         <div class="dim">{{ row.audio_seconds ? formatSpan(row.audio_seconds) : '—' }}</div>
+        <div class="bpm-cell" :class="tempoCell(row).tone" :title="tempoCell(row).title">
+          {{ tempoCell(row).text }}
+        </div>
         <div class="ph" :class="stageCell(row, 'transcribe').tone">
           <span v-if="stageCell(row, 'transcribe').tone === 'run' && row.stages.transcribe.state === 'running'"
                 class="minibar">

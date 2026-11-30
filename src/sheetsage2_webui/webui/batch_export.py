@@ -26,13 +26,15 @@ from typing import Any, Iterable, Mapping, Sequence
 from .job_files import safe_name, scan_files
 from .job_models import Job
 from ..svp import (DEFAULT_PARTS, SVP_PARTS, SVP_VERSION, build_svp, cache_key,
-                   export_path)
+                   export_path, normalize_tempo_override)
 
 #: 批量下载的两种口径。
 KINDS: tuple[str, ...] = ("svp", "files")
 
 #: 清单文件名：放在 zip 根目录，用户解压第一眼就能看到。
 MANIFEST_NAME = "_manifest.json"
+#: 单首导出速度偏好文件（落在工程 `.webui/` 下，不碰 `job.json`）。
+EXPORT_PREFS_NAME = "export_prefs.json"
 
 
 class BatchExportError(RuntimeError):
@@ -53,16 +55,90 @@ def normalize_parts(raw: Iterable[str] | str) -> list[str]:
     return chosen or list(DEFAULT_PARTS)
 
 
-def ensure_svp(job: Job, parts: Sequence[str]) -> tuple[Path, Mapping[str, Any] | None]:
+def load_export_prefs(job: Job) -> dict[str, Any]:
+    """读单首工程保存的导出速度偏好；没有或损坏就返回默认（auto / 1× / None）。"""
+    path = job.internal_dir / EXPORT_PREFS_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return normalize_tempo_override()
+    if not isinstance(data, dict):
+        return normalize_tempo_override()
+    try:
+        return normalize_tempo_override(
+            tempo_mode=data.get("tempo_mode", "auto"),
+            bpm_scale=data.get("bpm_scale", 1.0),
+            manual_bpm=data.get("manual_bpm"),
+        )
+    except ValueError:
+        return normalize_tempo_override()
+
+
+def save_export_prefs(
+    job: Job,
+    *,
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
+) -> dict[str, Any]:
+    """保存单首工程的导出速度偏好（批量打包自动沿用）。"""
+    prefs = normalize_tempo_override(
+        tempo_mode=tempo_mode, bpm_scale=bpm_scale, manual_bpm=manual_bpm,
+    )
+    path = job.internal_dir / EXPORT_PREFS_NAME
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return prefs
+
+
+def parse_scale_overrides(raw: str) -> dict[str, float]:
+    """解析批量打包传入的 `scale_ids`（形如 `id1:2,id2:0.5`）。"""
+    out: dict[str, float] = {}
+    for chunk in str(raw or "").split(","):
+        item = chunk.strip()
+        if not item or ":" not in item:
+            continue
+        job_id, raw_scale = item.split(":", 1)
+        job_id = job_id.strip()
+        if not job_id:
+            continue
+        override = normalize_tempo_override(tempo_mode="auto", bpm_scale=float(raw_scale.strip()))
+        out[job_id] = float(override["bpm_scale"])
+    return out
+
+
+def ensure_svp(
+    job: Job,
+    parts: Sequence[str],
+    *,
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
+) -> tuple[Path, Mapping[str, Any] | None]:
     """确保这个工程的 `.svp` 已生成，返回 `(路径, 统计)`；命中缓存时统计从旁文件读。"""
+    override = normalize_tempo_override(
+        tempo_mode=tempo_mode, bpm_scale=bpm_scale, manual_bpm=manual_bpm,
+    )
     options = dict(job.options)
-    key = cache_key(parts, SVP_VERSION, options, rev=job.artifacts_rev)
+    key = cache_key(
+        parts, SVP_VERSION, options, rev=job.artifacts_rev,
+        tempo_mode=override["tempo_mode"],
+        bpm_scale=override["bpm_scale"],
+        manual_bpm=override["manual_bpm"],
+    )
     target = export_path(job.internal_dir, key)
     stats_path = target.with_name(target.name + ".json")
     if target.is_file():
         return target, _read_stats(stats_path)
-    payload, stats = build_svp(job.out_dir, parts=list(parts), options=options,
-                               version=SVP_VERSION)
+    payload, stats = build_svp(
+        job.out_dir, parts=list(parts), options=options, version=SVP_VERSION,
+        tempo_mode=override["tempo_mode"],
+        bpm_scale=override["bpm_scale"],
+        manual_bpm=override["manual_bpm"],
+    )
     # 先写 .part 再改名：两个请求同时要同一份时不会读到半截文件
     temp = target.with_name(target.name + ".part")
     temp.write_bytes(payload)
@@ -74,21 +150,37 @@ def ensure_svp(job: Job, parts: Sequence[str]) -> tuple[Path, Mapping[str, Any] 
     return target, stats
 
 
-def export_batch(jobs: Sequence[Job], *, kind: str = "svp",
-                 parts: Sequence[str] = DEFAULT_PARTS) -> tuple[Path, dict[str, Any]]:
+def export_batch(
+    jobs: Sequence[Job],
+    *,
+    kind: str = "svp",
+    parts: Sequence[str] = DEFAULT_PARTS,
+    tempo_mode: str = "auto",
+    scale_overrides: Mapping[str, float] | None = None,
+) -> tuple[Path, dict[str, Any]]:
     """把 `jobs` 打成一个 zip，返回 `(临时文件, 清单)`。
 
     `kind="svp"` → 每首一个 `<歌名>.svp`；`kind="files"` → 每首的产物按 `<歌名>/<相对路径>`。
     单个工程失败（没扒谱、没音符）只记进清单的 `skipped`，不拖累整批。
     一首都没导出来抛 :class:`BatchExportError`，调用方负责清掉临时目录。
+
+    速度策略优先级（高 → 低）：
+    1. 批量弹窗显式勾选的 `scale_overrides[job.id]`（如半速曲勾了 `×2`）；
+    2. 单首导出弹窗保存过的 `export_prefs.json`（若非默认）；
+    3. 本次批量打包选择的全局 `tempo_mode`（`auto` 或 `segmented`）。
     """
     if kind not in KINDS:
         raise ValueError(f"未知的下载内容 {kind!r}；可选 {list(KINDS)}")
+    batch_mode = normalize_tempo_override(tempo_mode=tempo_mode)["tempo_mode"]
+    if batch_mode == "constant":
+        raise ValueError("批量导出不支持统一锁定单一 BPM，请在单首工程里设置")
+    overrides = dict(scale_overrides or {})
     work = Path(tempfile.mkdtemp(prefix="sheetsage2-batch-export-"))
     target = work / "batch.zip"
     manifest: dict[str, Any] = {
         "kind": kind,
         "parts": list(parts),
+        "tempo_mode": batch_mode,
         "created_at": time.time(),
         "exported": [],
         "skipped": [],
@@ -101,7 +193,9 @@ def export_batch(jobs: Sequence[Job], *, kind: str = "svp",
                 name = _unique_name(job.name, used)
                 try:
                     if kind == "svp":
-                        _add_svp(archive, job, name, parts, manifest)
+                        _add_svp(archive, job, name, parts, manifest,
+                                 batch_mode=batch_mode,
+                                 scale_override=overrides.get(job.id))
                     else:
                         _add_files(archive, job, name, manifest)
                 except (FileNotFoundError, ValueError) as exc:
@@ -132,19 +226,64 @@ def _unique_name(base: str, used: set[str]) -> str:
     return candidate
 
 
-def _add_svp(archive: zipfile.ZipFile, job: Job, name: str, parts: Sequence[str],
-             manifest: dict[str, Any]) -> None:
+def _resolve_batch_job_tempo(
+    job: Job,
+    *,
+    batch_mode: str,
+    scale_override: float | None,
+) -> dict[str, Any]:
+    """合并单首保存的偏好与批量打包策略。"""
+    saved = load_export_prefs(job)
+    has_saved = (
+        saved["tempo_mode"] != "auto"
+        or abs(float(saved["bpm_scale"]) - 1.0) > 1e-6
+        or saved["manual_bpm"] is not None
+    )
+    if scale_override is not None:
+        mode = saved["tempo_mode"] if saved["tempo_mode"] == "segmented" else batch_mode
+        return normalize_tempo_override(tempo_mode=mode, bpm_scale=scale_override)
+    if has_saved:
+        return saved
+    return normalize_tempo_override(tempo_mode=batch_mode)
+
+
+def _add_svp(
+    archive: zipfile.ZipFile,
+    job: Job,
+    name: str,
+    parts: Sequence[str],
+    manifest: dict[str, Any],
+    *,
+    batch_mode: str = "auto",
+    scale_override: float | None = None,
+) -> None:
     """写一个 `.svp` 进包。**统计可以缺，导出的记录不能缺**——否则命中缓存又没有旁文件时，
     明明导出了却会被判成"这批没有可导出的内容"。"""
-    path, stats = ensure_svp(job, parts)
+    tempo = _resolve_batch_job_tempo(job, batch_mode=batch_mode, scale_override=scale_override)
+    path, stats = ensure_svp(
+        job, parts,
+        tempo_mode=tempo["tempo_mode"],
+        bpm_scale=tempo["bpm_scale"],
+        manual_bpm=tempo["manual_bpm"],
+    )
     entry = f"{name}.svp"
     archive.write(path, entry)
-    record: dict[str, Any] = {"id": job.id, "name": job.name, "file": entry}
+    record: dict[str, Any] = {
+        "id": job.id,
+        "name": job.name,
+        "file": entry,
+        "tempo_mode": tempo["tempo_mode"],
+        "bpm_scale": tempo["bpm_scale"],
+    }
+    if tempo["manual_bpm"] is not None:
+        record["manual_bpm"] = tempo["manual_bpm"]
     if stats is not None:
         record.update({
             "notes": int(stats.get("notes") or 0),
             "tracks": [track.get("title") for track in stats.get("tracks") or []],
             "language": stats.get("language"),
+            "tempo_points": stats.get("tempo_points"),
+            "tempo_summary": stats.get("tempo_summary"),
         })
     manifest["exported"].append(record)
 

@@ -286,7 +286,7 @@
 .btable-head,
 .btable .brow {
   display: grid;
-  grid-template-columns: 34px minmax(180px, 1fr) 64px 92px 92px 64px 72px;
+  grid-template-columns: 34px minmax(150px, 1fr) 56px 116px 84px 84px 60px 60px;
   gap: 8px;
   align-items: center;
   padding: 0 12px;
@@ -365,6 +365,26 @@
 }
 .btable .ph.bad {
   color: var(--danger);
+}
+.btable .bpm-cell {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.btable .bpm-cell.idle {
+  color: var(--light);
+}
+.btable .bpm-cell.ok {
+  color: var(--muted);
+}
+.btable .bpm-cell.var {
+  color: var(--primary);
+}
+.btable .bpm-cell.warn {
+  color: var(--warn);
+  font-weight: 600;
 }
 .minibar {
   width: 34px;

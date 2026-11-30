@@ -14,10 +14,12 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from ..batch_export import (KINDS, BatchExportError, ensure_svp, export_batch,
-                            normalize_parts)
+                            load_export_prefs, normalize_parts,
+                            parse_scale_overrides, save_export_prefs)
 from ..job_files import is_internal, safe_name
 from ..job_models import Job
-from ...svp import (SVP_VERSION, SvpUnavailable, available_parts, load_project)
+from ...svp import (SVP_VERSION, SvpUnavailable, available_parts, load_project,
+                    normalize_tempo_override, tempo_info)
 from ._shared import ApiDeps, cleanup_dir, require_job
 
 
@@ -42,16 +44,24 @@ def build_router(deps: ApiDeps) -> APIRouter:
                             headers={"X-Artifact-Rev": str(job.artifacts_rev)})
 
     @router.get("/jobs/{job_id}/download")
-    async def download_bundle(job_id: str, kind: str = "zip",
-                              parts: str = "") -> FileResponse:
+    async def download_bundle(
+        job_id: str,
+        kind: str = "zip",
+        parts: str = "",
+        tempo_mode: str = "",
+        bpm_scale: float | None = None,
+        manual_bpm: float | None = None,
+    ) -> FileResponse:
         """下载：默认整包 zip；`kind=svp` 导 **Synthesizer V Studio 工程**。
 
         SVP 的内容由下载弹窗勾选（`?parts=vocal,instrumental,chords`），默认只有人声；
-        同一组勾选会缓存成一份文件，重复点不重新生成。
+        可选速度覆盖参数 `tempo_mode`（`auto` / `segmented` / `constant`）、`bpm_scale`（`0.5` / `1` / `2`）、
+        `manual_bpm`（`30–300`）。同一组勾选会缓存成一份文件，重复点不重新生成。
         """
         job = require_job(deps, job_id)
         if kind == "svp":
-            return await svp_download(job, parts)
+            return await svp_download(job, parts, tempo_mode=tempo_mode,
+                                      bpm_scale=bpm_scale, manual_bpm=manual_bpm)
         try:
             bundle = await run_in_threadpool(manager.bundle, job)
         except FileNotFoundError as exc:
@@ -62,17 +72,20 @@ def build_router(deps: ApiDeps) -> APIRouter:
 
     @router.get("/jobs/{job_id}/exports")
     async def export_options(job_id: str) -> dict[str, Any]:
-        """下载弹窗要显示的内容：哪几组能导、各多少个音、会占几轨。"""
+        """下载弹窗要显示的内容：哪几组能导、各多少个音、会占几轨，以及速度摘要。"""
         job = require_job(deps, job_id)
         try:
             project = await run_in_threadpool(load_project, job.out_dir)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="还没扒谱，没有工程可导") from exc
         rows = await run_in_threadpool(available_parts, job.out_dir, project)
+        tempo = await run_in_threadpool(tempo_info, project)
+        tempo["prefs"] = load_export_prefs(job)
         return {
             "name": job.name,
             "parts": rows,
             "defaults": [row["key"] for row in rows if row["default"]],
+            "tempo": tempo,
             "svp": {
                 "available": any(row["available"] for row in rows),
                 "version": SVP_VERSION,
@@ -80,37 +93,54 @@ def build_router(deps: ApiDeps) -> APIRouter:
             },
         }
 
-    async def svp_download(job: Job, parts: str) -> FileResponse:
+    async def svp_download(
+        job: Job,
+        parts: str,
+        *,
+        tempo_mode: str = "",
+        bpm_scale: float | None = None,
+        manual_bpm: float | None = None,
+    ) -> FileResponse:
         try:
             wanted = normalize_parts(parts)
+            explicit = bool(tempo_mode) or bpm_scale is not None or manual_bpm is not None
+            if explicit:
+                override = normalize_tempo_override(
+                    tempo_mode=tempo_mode or "auto",
+                    bpm_scale=1.0 if bpm_scale is None else bpm_scale,
+                    manual_bpm=manual_bpm,
+                )
+            else:
+                override = load_export_prefs(job)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             # 缓存键带产物版本戳（G3）：重跑过就一定重新生成，不会把上一版发出去。
-            target, _stats = await run_in_threadpool(ensure_svp, job, wanted)
+            target, _stats = await run_in_threadpool(
+                ensure_svp, job, wanted,
+                tempo_mode=override["tempo_mode"],
+                bpm_scale=override["bpm_scale"],
+                manual_bpm=override["manual_bpm"],
+            )
         except SvpUnavailable as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if explicit:
+            save_export_prefs(
+                job,
+                tempo_mode=override["tempo_mode"],
+                bpm_scale=override["bpm_scale"],
+                manual_bpm=override["manual_bpm"],
+            )
         name = f"{safe_name(job.name or 'sheetsage2')}.svp"
         return FileResponse(target, filename=name,
                             media_type="application/octet-stream",
                             headers={"X-Artifact-Rev": str(job.artifacts_rev)})
 
-    @router.get("/exports/batch")
-    async def batch_download(ids: str = "", kind: str = "svp",
-                             parts: str = "") -> FileResponse:
-        """**批量下载**：一次把多个工程打成一个 zip。
-
-        `ids` 是逗号分隔的工程 id（顺序即包内顺序）。`kind=svp`（默认）每首一个
-        `<歌名>.svp`；`kind=files` 把每首的产物按 `<歌名>/<相对路径>` 摊开。
-        包里总有一份 `_manifest.json` 记着"导出了哪些、跳过了哪些（为什么）"。
-
-        单个工程导不出来（还没扒谱 / 没音符）**不算整批失败**，只进清单的 skipped；
-        只有一首都导不出来才回 409。id 不存在回 404——"少了三首"必须当场知道。
-        """
+    def _parse_job_ids(ids: str) -> list[str]:
         chosen: list[str] = []
         for item in ids.split(","):
             job_id = item.strip()
@@ -118,11 +148,83 @@ def build_router(deps: ApiDeps) -> APIRouter:
                 chosen.append(job_id)
         if not chosen:
             raise HTTPException(status_code=400, detail="ids 不能为空（逗号分隔多个工程 id）")
+        return chosen
+
+    def _preview_batch_jobs(jobs: list[Job]) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        available_count = constant_count = variable_count = halftime_count = customized_count = 0
+        for job in jobs:
+            try:
+                project = load_project(job.out_dir)
+                info = tempo_info(project)
+                prefs = load_export_prefs(job)
+                info["prefs"] = prefs
+                available_count += 1
+                if info["constant"]:
+                    constant_count += 1
+                else:
+                    variable_count += 1
+                if info.get("halftime_hint") is not None:
+                    halftime_count += 1
+                if (
+                    prefs["tempo_mode"] != "auto"
+                    or abs(float(prefs["bpm_scale"]) - 1.0) > 1e-6
+                    or prefs["manual_bpm"] is not None
+                ):
+                    customized_count += 1
+                items.append({"id": job.id, "name": job.name, "available": True, "tempo": info})
+            except (FileNotFoundError, ValueError):
+                items.append({"id": job.id, "name": job.name, "available": False, "tempo": None})
+        return {
+            "items": items,
+            "summary": {
+                "total": len(jobs),
+                "available": available_count,
+                "constant": constant_count,
+                "variable": variable_count,
+                "halftime_suspects": halftime_count,
+                "customized": customized_count,
+            },
+        }
+
+    @router.get("/exports/batch/preview")
+    async def batch_export_preview(ids: str = "") -> dict[str, Any]:
+        """批量打包弹窗的数据源：汇总每首的速度概况、疑似半速项与已保存的单首偏好。"""
+        chosen = _parse_job_ids(ids)
+        jobs = [job for job_id in chosen if (job := manager.get(job_id)) is not None]
+        if not jobs:
+            raise HTTPException(status_code=404, detail="没有找到指定的工程")
+        return await run_in_threadpool(_preview_batch_jobs, jobs)
+
+    @router.get("/exports/batch")
+    async def batch_download(
+        ids: str = "",
+        kind: str = "svp",
+        parts: str = "",
+        tempo_mode: str = "auto",
+        scale_ids: str = "",
+    ) -> FileResponse:
+        """**批量下载**：一次把多个工程打成一个 zip。
+
+        `ids` 是逗号分隔的工程 id（顺序即包内顺序）。`kind=svp`（默认）每首一个
+        `<歌名>.svp`；`kind=files` 把每首的产物按 `<歌名>/<相对路径>` 摊开。
+        `tempo_mode` 支持 `auto`（默认）或 `segmented`（按段落规整）；
+        `scale_ids` 支持单首临时倍率覆盖（形如 `id1:2,id2:0.5`）。
+        包里总有一份 `_manifest.json` 记着"导出了哪些、跳过了哪些（为什么）"。
+
+        单个工程导不出来（还没扒谱 / 没音符）**不算整批失败**，只进清单的 skipped；
+        只有一首都导不出来才回 409。id 不存在回 404——"少了三首"必须当场知道。
+        """
+        chosen = _parse_job_ids(ids)
         if kind not in KINDS:
             raise HTTPException(status_code=400,
                                 detail=f"未知的下载内容 {kind!r}；可选 {list(KINDS)}")
         try:
             wanted = normalize_parts(parts)
+            overrides = parse_scale_overrides(scale_ids) if scale_ids else {}
+            batch_mode = normalize_tempo_override(tempo_mode=tempo_mode or "auto")["tempo_mode"]
+            if batch_mode == "constant":
+                raise ValueError("批量导出不支持统一锁定单一 BPM，请在单首工程里设置")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -136,7 +238,8 @@ def build_router(deps: ApiDeps) -> APIRouter:
 
         try:
             target, manifest = await run_in_threadpool(
-                export_batch, jobs, kind=kind, parts=wanted)
+                export_batch, jobs, kind=kind, parts=wanted,
+                tempo_mode=batch_mode, scale_overrides=overrides)
         except BatchExportError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except SvpUnavailable as exc:                 # 没装 libresvip

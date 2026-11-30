@@ -339,5 +339,105 @@ def test_cache_key_changes_with_the_selection(out_dir: Path):
     vocal = svp.cache_key(("vocal",), "1.9", {"language": ""})
     more = svp.cache_key(("vocal", "chords"), "1.9", {"language": ""})
     other_version = svp.cache_key(("vocal",), "2.0", {"language": ""})
-    assert len({vocal, more, other_version}) == 3
+    scaled = svp.cache_key(("vocal",), "1.9", {"language": ""}, bpm_scale=2.0)
+    segmented = svp.cache_key(("vocal",), "1.9", {"language": ""}, tempo_mode="segmented")
+    locked = svp.cache_key(("vocal",), "1.9", {"language": ""}, tempo_mode="constant", manual_bpm=96.0)
+    assert len({vocal, more, other_version, scaled, segmented, locked}) == 6
     assert vocal == svp.cache_key(("vocal",), "1.9", {"language": ""})
+
+
+def test_build_svp_double_scale_preserves_variable_tempo_and_doubles_notes(out_dir: Path):
+    """全局 ×2：变速曲（120→140）变成 240→280，音符时值同步拉长 2 倍，保留变速结构。"""
+    from libresvip.plugins.svp.constants import TICK_RATE
+    from libresvip.plugins.svp.synthv_studio_converter import SynthVStudioConverter
+
+    payload, stats = svp.build_svp(out_dir, parts=("vocal",), bpm_scale=2.0)
+    assert stats["bpm_scale"] == 2.0
+    assert stats["tempo_points"] == 2
+
+    raw = json.loads(payload.rstrip(b"\x00").decode("utf-8"))
+    tempos = [(item["position"], item["bpm"]) for item in raw["time"]["tempo"]]
+    # bar 1 起点仍为 0，bar 2 速度变化点距离翻倍（1920 -> 3840），速度翻倍（120->240, 140->280）
+    assert tempos == [(0, 240.0), (3840 * TICK_RATE, 280.0)]
+
+    target = out_dir / "double.svp"
+    target.write_bytes(payload)
+    back = SynthVStudioConverter.load(target, {})
+    vocal = back.track_list[0]
+    # 原 length 都是 120，×2 后全变成 240；首音仍从 240（bar 1 起点）开始
+    assert [note.start_pos for note in vocal.note_list] == [240, 480, 720]
+    assert [note.length for note in vocal.note_list] == [240, 240, 240]
+
+
+def test_build_svp_constant_mode_retimes_notes_by_audio_seconds(out_dir: Path):
+    """锁定恒速 240 BPM（原 120 BPM 的 2 倍）：只写 1 条速度，音符按秒重排自动拉长 2 倍。"""
+    from libresvip.plugins.svp.synthv_studio_converter import SynthVStudioConverter
+
+    payload, stats = svp.build_svp(out_dir, parts=("vocal",),
+                                   tempo_mode="constant", manual_bpm=240.0)
+    assert stats["tempo_mode"] == "constant"
+    assert stats["tempo_points"] == 1
+    assert stats["manual_bpm"] == 240.0
+
+    raw = json.loads(payload.rstrip(b"\x00").decode("utf-8"))
+    tempos = [(item["position"], item["bpm"]) for item in raw["time"]["tempo"]]
+    assert tempos == [(0, 240.0)]
+
+    target = out_dir / "const.svp"
+    target.write_bytes(payload)
+    back = SynthVStudioConverter.load(target, {})
+    vocal = back.track_list[0]
+    assert [note.start_pos for note in vocal.note_list] == [240, 480, 720]
+    assert [note.length for note in vocal.note_list] == [240, 240, 240]
+
+
+def test_build_svp_segmented_mode_uses_tempo_map(tmp_path: Path):
+    """按段落规整：类似《巴拉莱卡》（57.5→59.0）用 tempo_map 导出干净 2 点，而非逐小节碎片。"""
+    proj = {
+        "ppq": 1920,
+        "duration_seconds": 120.0,
+        "timeline": {
+            "tempo_map": [
+                {"tick": 960, "bpm": 57.5, "beats": 64, "start_seconds": 0.0},
+                {"tick": 16320, "bpm": 59.0, "beats": 154, "start_seconds": 67.8},
+            ],
+            "measures": [
+                {"index": 0, "tick_start": 0, "tick_end": 960, "numerator": 1, "denominator": 8,
+                 "bpm": 60.0, "is_pickup": True, "start": 0.0, "end": 0.5},
+                {"index": 1, "tick_start": 960, "tick_end": 8640, "numerator": 2, "denominator": 4,
+                 "bpm": 56.8, "is_pickup": False, "start": 0.5, "end": 4.7},
+                {"index": 2, "tick_start": 8640, "tick_end": 16320, "numerator": 2, "denominator": 4,
+                 "bpm": 58.1, "is_pickup": False, "start": 4.7, "end": 8.8},
+                {"index": 3, "tick_start": 16320, "tick_end": 24000, "numerator": 2, "denominator": 4,
+                 "bpm": 59.0, "is_pickup": False, "start": 8.8, "end": 12.9},
+            ],
+        },
+        "tracks": [
+            {"id": "vocal", "notes": [{"tick": 960, "dur": 960, "pitch": 60, "lyric": "啦"}]},
+        ],
+    }
+    (tmp_path / "project.json").write_text(json.dumps(proj), encoding="utf-8")
+
+    info = svp.tempo_info(proj)
+    assert info["constant"] is False
+    assert info["halftime_hint"] == 118.0
+    assert info["segmented_points"] == 2
+    assert info["exact_points"] == 4
+
+    payload, stats = svp.build_svp(tmp_path, parts=("vocal",),
+                                   tempo_mode="segmented", bpm_scale=2.0)
+    raw = json.loads(payload.rstrip(b"\x00").decode("utf-8"))
+    bpms = [item["bpm"] for item in raw["time"]["tempo"]]
+    assert bpms == [115.0, 118.0]
+    assert stats["tempo_points"] == 2
+
+
+def test_normalize_tempo_override_rejects_invalid_values():
+    with pytest.raises(ValueError):
+        svp.normalize_tempo_override(tempo_mode="constant", manual_bpm=960)
+    with pytest.raises(ValueError):
+        svp.normalize_tempo_override(tempo_mode="constant", manual_bpm=10)
+    with pytest.raises(ValueError):
+        svp.normalize_tempo_override(tempo_mode="constant", manual_bpm=None)
+    with pytest.raises(ValueError):
+        svp.normalize_tempo_override(bpm_scale=3.0)

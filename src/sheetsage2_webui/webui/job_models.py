@@ -329,6 +329,7 @@ class Job:
                 "audio_seconds": self._audio_seconds,
                 # 有没有官方歌词（只看有没有，不解析全文——40 行表每秒轮询不起）
                 "has_lrc": bool(str(self.options.get("lyrics_lrc") or "").strip()),
+                "tempo": self._tempo_row,
                 "stages": {
                     key: {
                         "state": run.state,
@@ -359,6 +360,35 @@ class Job:
             if value > 0:
                 return value
         return None
+
+    @property
+    def _tempo_row(self) -> dict[str, Any] | None:
+        """轻量速度摘要：给批量表行内露出 BPM（纯内存读 `highlights`，零磁盘 IO）。"""
+        hl = self.highlights
+        if not isinstance(hl, Mapping):
+            return None
+        bpm = hl.get("bpm")
+        if bpm is None:
+            return None
+        try:
+            bpm_val = round(float(bpm), 1)
+        except (TypeError, ValueError):
+            return None
+        stable: list[float] = []
+        for item in hl.get("stable_tempos") or []:
+            try:
+                val = round(float(item), 1)
+                if val > 0:
+                    stable.append(val)
+            except (TypeError, ValueError):
+                continue
+        return {
+            "bpm": bpm_val,
+            "constant": bool(hl.get("tempo_constant", True)),
+            "segments": int(hl.get("tempo_segments") or 1),
+            "stable_tempos": stable[:4],
+            "halftime": bool(hl.get("halftime_hint") is not None or bpm_val < 70.0),
+        }
 
 
 # --------------------------------------------------------------------- 进度
