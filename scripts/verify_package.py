@@ -36,7 +36,7 @@ DIST = ROOT / "dist"
 #: 包里必须有的东西（相对包根）。
 REQUIRED = (
     "00_start.bat", "01_install.bat", "02_models.bat", "03_AMD_ROCm.bat",
-    "downloads.json", "NOTICE",
+    "downloads.json", "constraints-cu128.txt", "NOTICE",
     "pyproject.toml",
     "README-internal-test.md",
     "runtime/python/python.exe",

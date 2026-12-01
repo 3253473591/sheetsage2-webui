@@ -1,5 +1,5 @@
 {
-  "version": "V2.0.2",
+  "version": "V2.0.3",
   "note": "内测包清单：随包带 Python + ffmpeg，torch 与模型首次运行时按这里下载。",
   "bundled": {
     "python": {
@@ -15,21 +15,25 @@
   "pypi": {
     "index_url": "https://pypi.tuna.tsinghua.edu.cn/simple",
     "extra_index_url": "https://pypi.org/simple",
+    "constraints": "constraints-cu128.txt",
     "packages": [
       "transformers==4.57.6",
       "qwen-asr"
     ]
   },
+  "torch_note": "torch 2.10.0+cu128：覆盖 GTX 16 / RTX 20·30·40·50 系（sm_70~sm_120）；与 cu130 同为 torch 2.10.0，依赖栈不用动。驱动要求 NVIDIA ≥ 525（CUDA 12.x 次版本兼容）。GTX 10 系及更老（Pascal/Maxwell）不在 cu128 里，走 CPU。依赖版本见 constraints-cu128.txt。",
   "torch": [
     {
-      "name": "torch-2.10.0+cu130-cp312-cp312-win_amd64.whl",
-      "url": "https://mirrors.nju.edu.cn/pytorch/whl/cu130/torch-2.10.0%2Bcu130-cp312-cp312-win_amd64.whl",
-      "sha256": "224649fa0ab181ec483cc368e3303dda1760e4ba31bea806b88979f855436aaa"
+      "name": "torch-2.10.0+cu128-cp312-cp312-win_amd64.whl",
+      "url": "https://mirrors.aliyun.com/pytorch-wheels/cu128/torch-2.10.0+cu128-cp312-cp312-win_amd64.whl",
+      "sha256": "fbde8f6a9ec8c76979a0d14df21c10b9e5cab6f0d106a73ca73e2179bc597cae",
+      "bytes": 2867409626
     },
     {
-      "name": "torchaudio-2.10.0+cu130-cp312-cp312-win_amd64.whl",
-      "url": "https://mirrors.nju.edu.cn/pytorch/whl/cu130/torchaudio-2.10.0%2Bcu130-cp312-cp312-win_amd64.whl",
-      "sha256": "267c6724da81b9f0773c4707079f8e92b31fc95bf543845fb06ef9b5fdce99b0"
+      "name": "torchaudio-2.10.0+cu128-cp312-cp312-win_amd64.whl",
+      "url": "https://mirrors.aliyun.com/pytorch-wheels/cu128/torchaudio-2.10.0+cu128-cp312-cp312-win_amd64.whl",
+      "sha256": "9a890dfbc7a3301f5ce7930f3ce452841f0c34e51686609628e99ed52c5cc775",
+      "bytes": 1952021
     }
   ],
   "models": {

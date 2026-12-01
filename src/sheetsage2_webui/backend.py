@@ -147,10 +147,10 @@ def resolve_device(requested: str | None, torch_module: Any | None = None) -> st
 #: CUDA 13.x 起底线是 R580；12.x 是 R525（次版本兼容）。
 MIN_DRIVER_FOR_CUDA = {13: 580, 12: 525, 11: 450}
 
-#: torch 的 CUDA 大版本 -> 官方 wheel 编进去的最低算力。cu130 起不再编 Maxwell/Pascal/Volta
-#: （sm_50~sm_70），也就是 GTX 9 系 / 10 系 / Titan V 用不了；16 系 / 20 系（sm_75）起才行。
+#: torch 的 CUDA 大版本 -> 官方 wheel 编进去的最低算力。cu128（torch 2.10）编到 sm_70，
+#: cu130 编到 sm_75——Maxwell/Pascal（9/10 系，sm_50~sm_61）在两者里都用不了，16/20 系起才行。
 #: 只用来在**没卡可用**时解释原因；有卡时以 `torch.cuda.get_arch_list()` 为准。
-MIN_ARCH_FOR_CUDA = {13: (7, 5)}
+MIN_ARCH_FOR_CUDA = {13: (7, 5), 12: (7, 0)}
 
 GPU_OK = "ok"
 GPU_NO_NVIDIA = "no_nvidia"            # nvidia-smi 不存在/读不到：没 N 卡或没装驱动

@@ -172,11 +172,12 @@ def test_diagnose_gpu_identifies_old_driver_on_rtx_30_series():
 
 def test_diagnose_gpu_identifies_unsupported_pascal_arch():
     info = backend.diagnose_gpu(
-        cuda_available=False, torch_cuda="13.0",
-        gpus=[{"name": "NVIDIA GeForce GTX 1080", "driver": "581.00", "compute_cap": (6, 1)}],
+        cuda_available=False, torch_cuda="12.8",
+        gpus=[{"name": "NVIDIA GeForce GTX 1080", "driver": "560.94", "compute_cap": (6, 1)}],
     )
     assert info["reason"] == backend.GPU_ARCH_UNSUPPORTED
     assert "6.1" in info["title"]
+    assert "7.0" in info["detail"]
 
 
 def test_diagnose_gpu_identifies_cpu_torch_and_no_nvidia():

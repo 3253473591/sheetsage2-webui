@@ -10,7 +10,7 @@
 |---|---|---|
 | `check` | 报环境：包根 / 便携 Python / 随包 ffmpeg / 磁盘 / 网络 | 永远跑（只看） |
 | `venv` | 用包里 `runtime\\python` 建 `.venv`（自带 pip，不需要 uv） | `.venv\\Scripts\\python.exe` 在 |
-| `torch` | torch + torchaudio 轮子：先看 `wheels/`，没有再按清单下（1.8 GB，可续传） | `.venv` 里 `import torch` 已经能过 |
+| `torch` | torch + torchaudio 轮子：先看 `wheels/`，没有再按清单下（2.7 GB，可续传） | `.venv` 里 `import torch` 已经能过 |
 | `pip` | `pip install -e ".[web,svp]" transformers==4.57.6 qwen-asr`（走清华镜像） | `sheetsage2_webui` + `fastapi` 都能 import |
 | `models` | 模型：默认**最小集 4.3 GB**（对齐器已随包带）；1.7B 识别模型可选（+4.5 GB），日语对齐器要 `--with-ja`（+1.7 GB） | `models/<仓库名>/config.json` 等关键文件在 |
 | `selfcheck` | `import torch` + CUDA 可用性 + ffmpeg 版本 + 模型齐不齐，写 `bootstrap-state.json` | 每次跑 |
@@ -121,7 +121,7 @@ def step_check(manifest: dict) -> dict:
     free = free_space(ROOT)
     say(f"    磁盘可用    {human_bytes(free)}")
     if free < 20 * 1024 ** 3:
-        say("    [!] 建议留 20 GB 以上（模型 6~10.4 GB + torch 1.8 GB + 产物）")
+        say("    [!] 建议留 20 GB 以上（模型 6~10.4 GB + torch 2.7 GB + 产物）")
     info["free_bytes"] = free
 
     try:
@@ -160,7 +160,7 @@ def venv_imports(module: str) -> bool:
 
 
 def step_torch(manifest: dict, *, dry_run: bool) -> None:
-    title("[3/6] torch / torchaudio（约 1.8 GB，断线可续传）")
+    title("[3/6] torch / torchaudio（约 2.7 GB，断线可续传）")
     if venv_imports("torch"):
         say("    已经装好了，跳过")
         return
@@ -205,11 +205,17 @@ def step_pip(manifest: dict, *, dry_run: bool) -> None:
         raise SystemExit("    [x] 还没装 torch。先跑 `01_install.bat`（会先下 torch 再装依赖），"
                          "或者 `01_install.bat --steps torch,pip`。")
     say("    正在装依赖（pip 的输出会一直滚，几分钟很正常）…")
-    code = run([VENV_PYTHON, "-m", "pip", "install", "-e", ".[web,svp]",
-                *manifest["pypi"]["packages"],
-                "--index-url", manifest["pypi"]["index_url"],
-                "--no-cache-dir"],
-               dry_run=dry_run)
+    command = [VENV_PYTHON, "-m", "pip", "install", "-e", ".[web,svp]",
+               *manifest["pypi"]["packages"],
+               "--index-url", manifest["pypi"]["index_url"],
+               "--no-cache-dir"]
+    # 版本钉死在 constraints 里：qwen-asr 会不设上限地带进 gradio / flask / librosa，而 gradio
+    # 又给 fastapi / starlette / pydantic 划了范围——不钉的话，每天装出来的都是另一套版本。
+    constraints = manifest["pypi"].get("constraints")
+    if constraints and (ROOT / constraints).is_file():
+        command += ["-c", str(ROOT / constraints)]
+        say(f"    按 {constraints} 锁定依赖版本（已验证过的一套）")
+    code = run(command, dry_run=dry_run)
     if code and not dry_run:
         # **必须响亮地失败**：这里吞掉返回码的话，环境是半成品，用户却在最后才发现
         # "No module named 'sheetsage2_webui'"——实测踩过。
@@ -315,7 +321,7 @@ def step_selfcheck(manifest: dict, model_results: list[dict], *,
         if torch_info["cuda"]:
             say(f"    GPU  {torch_info['gpu']}")
         else:
-            # 顺手查一次 nvidia-smi：30/40/50 系认不出卡绝大多数是驱动低于 cu130 的 R580 底线
+            # 顺手查一次 nvidia-smi：30/40/50 系认不出卡绝大多数是驱动低于 CUDA 12.x 的 R525 底线
             sys.path.insert(0, str(ROOT / "src"))
             try:
                 from sheetsage2_webui.backend import diagnose_gpu, query_nvidia_smi

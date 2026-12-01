@@ -51,7 +51,7 @@ SEVEN_ZIP_CANDIDATES = (Path(r"D:\7-Zip\7z.exe"),
 #: 目录整体带走。
 COPY_DIRS = ("src", "scripts", "tools", "web", "docs", "tests")
 #: 单个文件带走。
-COPY_FILES = ("pyproject.toml", "downloads.json", "NOTICE", "README.md",
+COPY_FILES = ("pyproject.toml", "downloads.json", "constraints-cu128.txt", "NOTICE", "README.md",
               "README-internal-test.md",
               "00_start.bat", "01_install.bat", "02_models.bat", "03_AMD_ROCm.bat",
               "unblock_files.bat", ".gitignore")
@@ -295,7 +295,7 @@ def sha256_of(path: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="打 SheetSage2 内测包")
-    parser.add_argument("--name", default="SheetSage2-Studio-V2.0.2", help="包名")
+    parser.add_argument("--name", default="SheetSage2-Studio-V2.0.3", help="包名")
     parser.add_argument("--python-runtime", type=Path, default=DEFAULT_PYTHON_RUNTIME,
                         help="便携 CPython 目录（默认取 uv 装的那份）")
     parser.add_argument("--ffmpeg", type=Path, default=DEFAULT_FFMPEG,
