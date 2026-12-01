@@ -38,7 +38,7 @@ REQUIRED = (
     "00_start.bat", "01_install.bat", "02_models.bat", "03_AMD_ROCm.bat",
     "downloads.json", "constraints-cu128.txt", "NOTICE",
     "pyproject.toml",
-    "README-internal-test.md",
+    "README.md",
     "runtime/python/python.exe",
     "runtime/ffmpeg/bin/ffmpeg.exe",
     "runtime/ffmpeg/LICENSE-ffmpeg.txt",
@@ -158,10 +158,6 @@ def check_version_strings(package: Path, version: str) -> None:
           f'default="SheetSage2-Studio-{version}"' in builder)
     tests = (package / "tests/test_packaging.py").read_text(encoding="utf-8")
     check("test_packaging 清单断言", f'manifest["version"] == "{version}"' in tests)
-    readme = (package / "README-internal-test.md").read_text(encoding="utf-8")
-    alpha = version.replace("alpha", "alpha ")
-    check("内测说明标题", readme.splitlines()[0].startswith(f"# SheetSage2 Studio · {alpha}"),
-          readme.splitlines()[0])
 
 
 def check_this_rounds_changes(package: Path) -> None:

@@ -52,7 +52,6 @@ SEVEN_ZIP_CANDIDATES = (Path(r"D:\7-Zip\7z.exe"),
 COPY_DIRS = ("src", "scripts", "tools", "web", "docs", "tests")
 #: 单个文件带走。
 COPY_FILES = ("pyproject.toml", "downloads.json", "constraints-cu128.txt", "NOTICE", "README.md",
-              "README-internal-test.md",
               "00_start.bat", "01_install.bat", "02_models.bat", "03_AMD_ROCm.bat",
               "unblock_files.bat", ".gitignore")
 #: 目录里不要的东西。
