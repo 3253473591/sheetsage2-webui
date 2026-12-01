@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-files-only", action="store_true", help="只用本地权重缓存")
     parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help="歌词识别模型（默认本地 1.7B）")
     parser.add_argument("--aligner", default=DEFAULT_ALIGNER, help="逐字对齐模型")
-    parser.add_argument("--asr-device", default="cuda:0", help="歌词识别设备")
+    parser.add_argument("--asr-device", default="auto", help="歌词识别设备（auto / cuda:0 / cpu）")
     parser.add_argument("--asr-max-vram", default=None,
                         help="给歌词识别模型一个显存预算（如 5GiB）：放不下的层留在内存里，"
                              "前向时临时搬上卡。用来在显存紧张时让两个模型同时常驻——"
@@ -60,10 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--asr-max-slice", type=float, default=None,
                         help="歌词识别单个切片的上限秒数（默认 90）。显存峰值随切片长度线性涨，"
                              "小显存卡（4G）建议 30")
-    parser.add_argument("--engine-weights", default="fp32", choices=("fp32", "bf16", "fp16"),
-                        help="扒谱模型的权重精度（默认 fp32，= 一直以来的行为）。"
-                             "SheetSage2 不支持 offload（只接受单设备），小显存卡只能靠 bf16 "
-                             "把权重减半：实测扒谱阶段峰值 3379MiB -> 见 scripts/probe_asr_offload.py")
+    parser.add_argument("--engine-weights", default="bf16", choices=("fp32", "bf16", "fp16"),
+                        help="扒谱模型的权重精度（默认 bf16，省近半显存并提速；CPU/老卡自动兜底）。"
+                             "SheetSage2 不支持 offload（只接受单设备），小显存卡全靠它把权重减半")
 
     parser.add_argument("--language", default="",
                         help="歌词识别语言的**默认值**（空 = 自动让模型判）。"

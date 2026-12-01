@@ -12,10 +12,10 @@
 from __future__ import annotations
 
 import json
-import queue
 import shutil
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
@@ -76,13 +76,18 @@ class Scheduler:
                  stall_timeout: float | Mapping[str, float] | None = None,
                  hard_timeout: float | Mapping[str, float] | None = None,
                  watchdog_interval: float = 1.0,
-                 stuck_grace: float = STUCK_GRACE) -> None:
+                 stuck_grace: float = STUCK_GRACE,
+                 phase_first: bool = True) -> None:
         self.root = Path(root)
         self._store = store
         self._lookup = lookup
         self._runners: dict[str, StageRunner] = dict(runners or {})
         self._workers = max(1, int(workers))
-        self._queue: queue.Queue[str | None] = queue.Queue()
+        #: 分阶段优先：队列里有多个待跑任务时，先把所有「扒谱」跑完再集中跑「歌词识别」，
+        #: 避免 20 首歌来回卸/载两套大模型 39 次；单曲或仅有歌词任务时退化为普通 FIFO。
+        self.phase_first = bool(phase_first)
+        self._pending: deque[str] = deque()
+        self._cond = threading.Condition()
         self._threads: list[threading.Thread] = []
         self._stop = threading.Event()
         #: 阶段守护（G6）：无进展超过 `stall_timeout` 或总时长超过 `hard_timeout` 就判失败。
@@ -123,7 +128,10 @@ class Scheduler:
     def submit(self, job_id: str) -> None:
         """把工程交给工作线程（先确保线程起来了）。"""
         self.ensure_workers()
-        self._queue.put(job_id)
+        with self._cond:
+            if job_id not in self._pending:
+                self._pending.append(job_id)
+            self._cond.notify_all()
 
     def ensure_workers(self) -> None:
         """工作线程与看门狗懒启动（第一次有活干时才建；模块导入时不起线程）。"""
@@ -132,8 +140,8 @@ class Scheduler:
     def shutdown(self, timeout: float = 5.0) -> None:
         """请求停止；正在跑的阶段不会被粗暴中断。"""
         self._stop.set()
-        for _ in self._threads:
-            self._queue.put(None)
+        with self._cond:
+            self._cond.notify_all()
         for thread in self._threads:
             thread.join(timeout=timeout)
         self._threads.clear()
@@ -260,15 +268,41 @@ class Scheduler:
         job.emit("log", phase=watch.phase, message=f"已强制中止：{message}")
         self._store.write_metadata(job)
     # ---------------------------------------------------------------- 工作线程
+    def _peek_next_phase(self, job: Job) -> str | None:
+        with job.lock:
+            for phase in job.plan:
+                if job.stages[phase].state not in STAGE_TERMINAL:
+                    return phase
+        return None
+
+    def _pop_next_job(self) -> str | None:
+        """从待跑队列挑下一个任务；`phase_first` 开启时优先挑下一阶段为 `transcribe` 的。"""
+        with self._cond:
+            while not self._stop.is_set() and not self._pending:
+                self._cond.wait(timeout=0.5)
+            if self._stop.is_set():
+                return None
+            if not self._pending:
+                return None
+            if self.phase_first and len(self._pending) > 1:
+                for idx, candidate_id in enumerate(self._pending):
+                    candidate = self._lookup(candidate_id)
+                    if candidate is not None and self._peek_next_phase(candidate) == "transcribe":
+                        del self._pending[idx]
+                        return candidate_id
+            return self._pending.popleft()
+
     def _work(self) -> None:
         while not self._stop.is_set():
-            try:
-                job_id = self._queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if job_id is None:
-                return
             if not self._wait_gate():
+                return
+            job_id = self._pop_next_job()
+            if job_id is None:
+                continue
+            if not self._wait_gate():
+                with self._cond:
+                    if job_id not in self._pending:
+                        self._pending.appendleft(job_id)
                 return
             job = self._lookup(job_id)
             if job is None:
@@ -298,24 +332,33 @@ class Scheduler:
                 job.state = "cancelled"
                 return
             job.state = "running"
-        while True:
-            phase = self._next_phase(job)
-            if phase is None:
-                break
-            self._run_phase(job, phase)
+        phase = self._next_phase(job)
+        if phase is None:
+            self._finish(job)
+            return
+        self._run_phase(job, phase)
+        with job.lock:
+            cancelled = job.cancel_requested
+            stopped = job.stages[phase].state in ("failed", "cancelled")
+        if cancelled:
+            # 取消：剩下的阶段一起标 cancelled（否则会留下"工程已终态、阶段还 queued"
+            # 的僵尸，下次「继续剩余」会被去重条件挡住）。
+            self._cancel_rest(job, phase)
+            self._finish(job)
+            return
+        if stopped:
+            # 这一阶段没成功：**剩下的阶段一起跳过**（批量下否则 40 首变 80 次失败，
+            # 甚至拿上一版 project.json 把旧谱面填上新歌词）。
+            self._skip_rest(job, phase)
+            self._finish(job)
+            return
+        if self._peek_next_phase(job) is not None:
+            # 还有后续阶段（如歌词识别）：退回排队态并重入队，让队列里其它「扒谱」先跑完
             with job.lock:
-                cancelled = job.cancel_requested
-                stopped = job.stages[phase].state in ("failed", "cancelled")
-            if cancelled:
-                # 取消：剩下的阶段一起标 cancelled（否则会留下"工程已终态、阶段还 queued"
-                # 的僵尸，下次「继续剩余」会被去重条件挡住）。
-                self._cancel_rest(job, phase)
-                break
-            if stopped:
-                # 这一阶段没成功：**剩下的阶段一起跳过**（批量下否则 40 首变 80 次失败，
-                # 甚至拿上一版 project.json 把旧谱面填上新歌词）。
-                self._skip_rest(job, phase)
-                break
+                job.state = "queued"
+            self._store.write_metadata(job)
+            self.submit(job.id)
+            return
         self._finish(job)
 
     def _cancel_rest(self, job: Job, phase: str) -> None:

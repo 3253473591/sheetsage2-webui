@@ -146,3 +146,46 @@ def test_venv_python_falls_back_when_rocm_env_missing(tmp_path):
     (tmp_path / ".venv" / "Scripts" / "python.exe").write_text("", encoding="utf-8")
     backend.write_backend_marker(tmp_path, backend.BACKEND_ROCM)
     assert backend.venv_python(tmp_path).parent.parent.name == ".venv"
+
+
+# ---------------------------------------------------------------- resolve_device & diagnose_gpu
+def test_resolve_device_falls_back_to_cpu_without_cuda():
+    no_gpu = fake_torch(available=False)
+    has_gpu = fake_torch(available=True)
+    assert backend.resolve_device("auto", no_gpu) == "cpu"
+    assert backend.resolve_device("cuda:0", no_gpu) == "cpu"
+    assert backend.resolve_device("cpu", has_gpu) == "cpu"
+    assert backend.resolve_device("auto", has_gpu) == "cuda:0"
+    assert backend.resolve_device("cuda:1", has_gpu) == "cuda:1"
+
+
+def test_diagnose_gpu_identifies_old_driver_on_rtx_30_series():
+    info = backend.diagnose_gpu(
+        cuda_available=False, torch_cuda="13.0",
+        gpus=[{"name": "NVIDIA GeForce RTX 3060", "driver": "566.36", "compute_cap": (8, 6)}],
+    )
+    assert info["reason"] == backend.GPU_DRIVER_TOO_OLD
+    assert info["need_driver"] == 580
+    assert "RTX 3060" in info["title"]
+    assert "580" in info["detail"]
+
+
+def test_diagnose_gpu_identifies_unsupported_pascal_arch():
+    info = backend.diagnose_gpu(
+        cuda_available=False, torch_cuda="13.0",
+        gpus=[{"name": "NVIDIA GeForce GTX 1080", "driver": "581.00", "compute_cap": (6, 1)}],
+    )
+    assert info["reason"] == backend.GPU_ARCH_UNSUPPORTED
+    assert "6.1" in info["title"]
+
+
+def test_diagnose_gpu_identifies_cpu_torch_and_no_nvidia():
+    cpu_torch = backend.diagnose_gpu(
+        cuda_available=False, torch_cuda=None,
+        gpus=[{"name": "NVIDIA GeForce RTX 4060", "driver": "581.00", "compute_cap": (8, 9)}],
+    )
+    assert cpu_torch["reason"] == backend.GPU_CPU_TORCH
+
+    no_gpu = backend.diagnose_gpu(cuda_available=False, torch_cuda="13.0", gpus=[])
+    assert no_gpu["reason"] == backend.GPU_NO_NVIDIA
+

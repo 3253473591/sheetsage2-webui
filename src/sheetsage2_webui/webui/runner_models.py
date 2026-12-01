@@ -62,6 +62,14 @@ class EngineProvider:
         config = config or self.config
         key = self._key_of(config)
         with self._lock:
+            # 上一首若因单曲显存不足退回 CPU，不能让整批后续曲目都留在 CPU 上慢跑
+            if (self._engine is not None and self._engine.device == "cpu"
+                    and not str(config.device).startswith("cpu")
+                    and self._key == key):
+                self._engine = None
+                _free_cuda()
+                if progress is not None:
+                    progress.log("上一首曾退回 CPU，重新尝试在显卡上加载模型")
             if self._engine is not None and self._key != key:
                 self._engine = None
                 _free_cuda()
@@ -117,13 +125,17 @@ class AsrProvider:
                 "models": dict(self.choices)}
 
     def config_for(self, job: Job) -> AsrConfig:
-        """按工程选的「模型 / 对齐器」换一个权重目录；认不出的标签就用服务端默认。"""
+        """按工程选的「模型 / 对齐器 / 设备」换配置；认不出的标签就用服务端默认。"""
         label = str(job.options.get("asr_model") or "")
         path = self.choices.get(label)
         config = self.config if path is None else replace(self.config, asr_model=path)
         aligner = str(job.options.get("aligner") or "").strip().lower()
         if aligner and aligner != config.aligner:
             config = replace(config, aligner=aligner)
+        # 用户在页面上把「设备」改成 CPU 时，歌词识别也要跟着走 CPU，不能硬顶 cuda:0
+        wanted_device = str(job.options.get("device") or "").strip().lower()
+        if wanted_device == "cpu" and config.device != "cpu":
+            config = replace(config, device="cpu")
         return config
 
     def get(self, progress: Progress | None = None,
@@ -146,7 +158,7 @@ class AsrProvider:
                 self._engine = engine
                 if progress is not None:
                     progress.log(f"识别模型就绪：{Path(str(config.asr_model)).name} "
-                                 f"@ {config.device}")
+                                 f"@ {engine.device}")
             self._key = key
             return self._engine
 
@@ -218,5 +230,5 @@ def default_asr_config(models_root: Path | None = None) -> AsrConfig:
         # 而默认走的是随包的 TIFA，本来也不需要它（日语才用 Qwen 对齐器）。
         aligner_model=aligner if (aligner / "config.json").is_file() else None,
         language="Chinese",
-        device="cuda:0",
+        device="auto",
     )

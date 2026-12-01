@@ -377,6 +377,21 @@ def test_load_kwargs_without_an_aligner_stays_clean():
     assert offloaded["max_memory"] == {0: "2GiB", "cpu": "96GiB"}     # 默认给内存留 96GiB
 
 
+def test_load_kwargs_on_cpu_skips_gpu_offload_budget():
+    """落到 CPU 时不能带 `max_memory={0: ...}`，否则没卡机器照样在 accelerate 里炸。"""
+    config = AsrConfig(asr_model="m", aligner_model="a", device="cuda:0", max_vram="2GiB")
+    kwargs = asr_load_kwargs(config, "fp32", device="cpu")
+    assert kwargs["device_map"] == "cpu"
+    assert "max_memory" not in kwargs
+    assert kwargs["forced_aligner_kwargs"]["device_map"] == "cpu"
+    assert "max_memory" not in kwargs["forced_aligner_kwargs"]
+
+
+def test_tifa_precision_uses_fp32_on_cpu():
+    engine = AsrEngine(AsrConfig(asr_model="m", device="cpu"))
+    assert engine._tifa_precision() == "32-true"
+
+
 # ------------------------------------------------- 日语：没有对齐器就停下来
 def test_qwen_aligner_ready_needs_config_json(tmp_path):
     engine = AsrEngine.__new__(AsrEngine)          # 不 load，只测这一个判断
@@ -728,3 +743,101 @@ def test_asr_auto_mode_handles_english_intro_then_korean_slice(tmp_path, monkeyp
     assert tifa_calls == [("Never stop", "en"), ("Baby come on", "en")]
     assert [c.text for c in run.chars] == ["Never", "사", "랑", "해", "Baby"]
     assert run.chars[0].parts and run.chars[-1].parts
+
+
+def test_transcribe_sections_skips_redundant_qwen_aligner_and_batches_tifa(tmp_path, monkeypatch):
+    """装了 Qwen 对齐器但中/英文全走 TIFA 时，不跑冗余 Qwen 对齐，且 TIFA 批处理合批调用。"""
+    from types import SimpleNamespace
+    from sheetsage2_webui.asr import AlignedChar, AsrConfig, AsrEngine, Section
+
+    aligner_calls: list[tuple[str, list[str]]] = []
+    tifa_batches: list[list[str]] = []
+    time_stamp_flags: list[bool] = []
+
+    class FakeAligner:
+        def align(self, audio, text, langs):
+            aligner_calls.append((text, list(langs)))
+            return [[SimpleNamespace(text=text, start_time=0.1, end_time=0.5)]]
+
+    class FakeModel:
+        forced_aligner = FakeAligner()
+
+        def __init__(self):
+            self.i = 0
+
+        def transcribe(self, audio, language=None, return_time_stamps=False, max_new_tokens=None):
+            time_stamp_flags.append(bool(return_time_stamps))
+            texts = ["第一句", "第二句", "第三句"]
+            txt = texts[self.i]
+            self.i += 1
+            return [SimpleNamespace(text=txt, language="Chinese", time_stamps=None)]
+
+    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa"))
+    engine._model = FakeModel()
+    monkeypatch.setattr(engine, "_tifa_ready", lambda: (True, ""))
+    monkeypatch.setattr(
+        engine, "_extract",
+        lambda audio, sec, target, tifa=False: (target.write_bytes(b"w"), target)[1],
+    )
+
+    def fake_tifa(pending, run, requested, language=None):
+        tifa_batches.append([txt for _clip, txt, _off in pending])
+        return [AlignedChar(txt[0], off + 0.1, off + 0.4) for _clip, txt, off in pending]
+
+    monkeypatch.setattr(engine, "_align_with_tifa", fake_tifa)
+
+    secs = [Section(0.0, 5.0), Section(5.0, 10.0), Section(10.0, 15.0)]
+    run = engine.transcribe_sections(tmp_path / "a.mp3", secs, language=None, workdir=tmp_path / "w")
+    assert time_stamp_flags == [False, False, False]
+    assert aligner_calls == []
+    assert tifa_batches == [["第一句", "第二句", "第三句"]]
+    assert [c.text for c in run.chars] == ["第", "第", "第"]
+
+
+def test_transcribe_sections_korean_mixed_calls_qwen_on_demand_and_english_to_tifa(tmp_path, monkeypatch):
+    """韩英混唱带真实 forced_aligner 时：仅韩语段按需调 forced_aligner，纯英文段走 TIFA。"""
+    from types import SimpleNamespace
+    from sheetsage2_webui.asr import AlignedChar, AsrConfig, AsrEngine, Section
+
+    aligner_calls: list[tuple[str, list[str]]] = []
+    tifa_calls: list[tuple[str, str]] = []
+
+    class FakeAligner:
+        def align(self, audio, text, langs):
+            aligner_calls.append((text, list(langs)))
+            return [[SimpleNamespace(text=text, start_time=0.1, end_time=0.7)]]
+
+    class FakeModel:
+        forced_aligner = FakeAligner()
+
+        def __init__(self):
+            self.i = 0
+
+        def transcribe(self, audio, language=None, return_time_stamps=False, max_new_tokens=None):
+            assert return_time_stamps is False
+            texts = ["사랑해", "Baby come on"]
+            txt = texts[self.i]
+            self.i += 1
+            return [SimpleNamespace(text=txt, language="Korean", time_stamps=None)]
+
+    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa"))
+    engine._model = FakeModel()
+    monkeypatch.setattr(engine, "_tifa_ready", lambda: (True, ""))
+    monkeypatch.setattr(engine, "_qwen_aligner_ready", lambda: True)
+    monkeypatch.setattr(
+        engine, "_extract",
+        lambda audio, sec, target, tifa=False: (target.write_bytes(b"w"), target)[1],
+    )
+
+    def fake_tifa(pending, run, requested, language=None):
+        _clip, txt, off = pending[0]
+        tifa_calls.append((txt, str(language)))
+        return [AlignedChar("Baby", off + 0.1, off + 0.4, (off + 0.25,), 0.85)]
+
+    monkeypatch.setattr(engine, "_align_with_tifa", fake_tifa)
+
+    secs = [Section(0.0, 5.0), Section(5.0, 10.0)]
+    run = engine.transcribe_sections(tmp_path / "a.mp3", secs, language="Korean", workdir=tmp_path / "w")
+    assert aligner_calls == [("사랑해", ["Korean"])]
+    assert tifa_calls == [("Baby come on", "en")]
+    assert [c.text for c in run.chars] == ["사", "랑", "해", "Baby"]

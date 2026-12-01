@@ -42,6 +42,34 @@ def test_weights_dtype_is_the_only_vram_lever_for_the_engine():
 
     assert "device_map" not in engine_load_kwargs(EngineConfig(weights_dtype="bf16"))
     assert weights_dtype_choice(EngineConfig(weights_dtype="bf16")) == "bf16"
-    assert weights_dtype_choice(EngineConfig()) == "fp32"          # 默认 = 一直以来的行为
+    assert weights_dtype_choice(EngineConfig()) == "bf16"          # 默认 bf16：提速且省近半显存
+    assert weights_dtype_choice(EngineConfig(weights_dtype="fp32")) == "fp32"
+
+
+def test_engine_provider_recovers_gpu_after_single_song_cpu_fallback(monkeypatch):
+    """3050 4G 上某首歌 OOM 退回 CPU 后，下一首歌应尝试重回 GPU，不能整批卡在 CPU。"""
+    from types import SimpleNamespace
+    from sheetsage2_webui.webui import runner_models
+
+    created = []
+
+    class FakeEngine:
+        def __init__(self, config):
+            self.config = config
+            self.device = "cuda"
+            self.effective_dtype = "bf16"
+            created.append(self)
+
+        def load(self):
+            return self
+
+    monkeypatch.setattr(runner_models, "SheetSage2Engine", FakeEngine)
+    provider = runner_models.EngineProvider(EngineConfig(device="auto", weights_dtype="bf16"))
+    first = provider.get()
+    assert first is created[0]
+    first.device = "cpu"  # 模拟单曲 OOM 退回 CPU
+    second = provider.get()
+    assert second is created[1]
+    assert len(created) == 2
     with pytest.raises(ValueError):
         weights_dtype_choice(EngineConfig(weights_dtype="int8"))

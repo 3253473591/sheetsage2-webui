@@ -432,7 +432,7 @@ class AsrConfig:
     tifa_model: str | Path | None = None
     tifa_precision: str = "16-mixed"
     language: str | None = "Chinese"
-    device: str = "cuda:0"
+    device: str = "auto"
     dtype: str = "bfloat16"
     max_slice_seconds: float = DEFAULT_MAX_SLICE_SECONDS
     tokens_per_second: float = DEFAULT_TOKENS_PER_SECOND
@@ -458,7 +458,8 @@ class AsrConfig:
         return self.max_slice_seconds
 
 
-def asr_load_kwargs(config: AsrConfig, dtype: Any) -> dict[str, Any]:
+def asr_load_kwargs(config: AsrConfig, dtype: Any,
+                    *, device: str | None = None) -> dict[str, Any]:
     """把 `AsrConfig` 折成 `Qwen3ASRModel.from_pretrained` 的参数。
 
     `qwen_asr` 把不认识的关键字原样转给 `transformers.AutoModel.from_pretrained`，
@@ -466,9 +467,11 @@ def asr_load_kwargs(config: AsrConfig, dtype: Any) -> dict[str, Any]:
 
     注意 `max_memory` 是**每个模型各自**的上限（ASR 与对齐器是两次 `from_pretrained`）：
     预算必须小于单个模型的权重大小才会真的 offload，否则它会全部放在卡上。
+    落到 CPU 时必须跳过 `max_memory={0: ...}`，否则没卡机器照样在 accelerate 里炸。
     """
+    target = str(device or config.device)
     kwargs: dict[str, Any] = {"dtype": dtype, "max_inference_batch_size": 1}
-    if config.max_vram:
+    if config.max_vram and not target.startswith("cpu"):
         memory = {0: config.max_vram, "cpu": config.max_ram}
         kwargs["device_map"] = "auto"
         kwargs["max_memory"] = memory
@@ -477,10 +480,10 @@ def asr_load_kwargs(config: AsrConfig, dtype: Any) -> dict[str, Any]:
             kwargs["forced_aligner_kwargs"] = {"dtype": dtype, "device_map": "auto",
                                                "max_memory": memory}
         return kwargs
-    kwargs["device_map"] = config.device
+    kwargs["device_map"] = target
     if config.aligner_model:
         kwargs["forced_aligner"] = str(config.aligner_model)
-        kwargs["forced_aligner_kwargs"] = dict(dtype=dtype, device_map=config.device)
+        kwargs["forced_aligner_kwargs"] = dict(dtype=dtype, device_map=target)
     return kwargs
 
 
@@ -606,28 +609,48 @@ class AsrEngine:
         self._model = None
         self._tifa = None
         self._workdir: Path | None = None
+        self._device: str | None = None
 
     @property
     def loaded(self) -> bool:
         return self._model is not None
+
+    @property
+    def device(self) -> str:
+        """实际跑在哪个设备上（未加载时返回配置值）。"""
+        return self._device or self.config.device
+
+    def _effective_device(self) -> str:
+        if self._device is None:
+            from .backend import resolve_device
+
+            self._device = resolve_device(self.config.device)
+        return self._device
+
+    def _tifa_precision(self) -> str:
+        # CPU 上不走 16-mixed（老 CPU 没有 bf16 指令，且 Lightning 会报混精告警）
+        if self._effective_device().startswith("cpu"):
+            return "32-true"
+        return self.config.tifa_precision
 
     def load(self) -> "AsrEngine":
         if self._model is not None:
             return self
         import torch
         from qwen_asr import Qwen3ASRModel
+        from .backend import bf16_supported
 
-        # A 卡（ROCm）上 RDNA2 一类没有 bf16 指令：硬用 bfloat16 会在加载/前向时炸，
-        # 所以这里也走一遍探测，不支持就落 float16（精度够、显存一样省一半）。
+        device = self._effective_device()
+        # CPU 统一走 float32（无 AVX512-BF16 的 CPU 上 bfloat16 慢且易炸）；
+        # A 卡（ROCm）上 RDNA2 一类没有 bf16 指令：不支持就落 float16（显存一样省一半）。
         name = self.config.dtype
-        if name == "bfloat16":
-            from .backend import bf16_supported
-
-            if str(self.config.device) != "cpu" and not bf16_supported():
-                name = "float16"
+        if device.startswith("cpu"):
+            name = "float32"
+        elif name == "bfloat16" and not bf16_supported(torch):
+            name = "float16"
         dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16,
                  "float32": torch.float32}[name]
-        kwargs = asr_load_kwargs(self.config, dtype)
+        kwargs = asr_load_kwargs(self.config, dtype, device=device)
         self._model = Qwen3ASRModel.from_pretrained(str(self.config.asr_model), **kwargs)
         return self
 
@@ -762,8 +785,10 @@ class AsrEngine:
             if script != "zh" and language == "zh":
                 language = script
         if self._tifa is None:
+            batch_size = 2 if self.config.max_vram else 4
             self._tifa = TifaAligner(self.config.tifa_model, language=language,
-                                     precision=self.config.tifa_precision)
+                                     precision=self._tifa_precision(),
+                                     batch_size=batch_size)
         else:
             self._tifa.language = language
         charsets = self._tifa.align_many([(clip, text) for clip, text, _ in pending])
@@ -886,7 +911,7 @@ class AsrEngine:
                         if self._tifa is None:
                             self._tifa = TifaAligner(self.config.tifa_model,
                                                      language="en",
-                                                     precision=self.config.tifa_precision)
+                                                     precision=self._tifa_precision())
                         else:
                             self._tifa.language = "en"
                         charsets = self._tifa.align_many(
@@ -1191,91 +1216,164 @@ class AsrEngine:
                 run.warnings.append(f"{name}：本次使用 Qwen 对齐器（纯英文段落仍走 TIFA）")
         #: 整首曲定一次的 TIFA 语种（见下面的 sticky_lang）
         sticky_lang: str | None = None
+        #: TIFA 批处理队列：积攒 (clip, text, start, lang) 一起对齐，省掉每段重建 pl.Trainer 的开销。
+        tifa_pending: list[tuple[Path, str, float, str]] = []
+        tifa_batch = 2 if self.config.max_vram else 4
+        has_inline_aligner = getattr(self._model, "forced_aligner", None) is not None
 
-        for index, section in enumerate(sections):
-            if progress:
-                progress({"stage": "asr", "index": index + 1, "total": len(sections),
-                          "start": section.start, "end": section.end})
-            clip = self._extract(audio, section, work / f"slice-{index:03d}.wav",
-                                 tifa=tifa_mode)
-            # 装了对齐器就一并要时间戳：日文歌是识别完才知道语种，事后再补来不及。
-            want_timestamps = self.config.aligner_model is not None
-            tokens = int(min(self.config.max_new_tokens_cap,
-                             max(64, section.seconds * self.config.tokens_per_second)))
-            # 两次尝试（带/不带 max_new_tokens）都要被同一个 except 兜住：
-            # 把重试写在 `except TypeError:` 里面的话，**重试自己抛的异常会逃出去**，
-            # 变成整个任务的失败，而不是"这一段没识别出来"的告警。实测踩过：
-            # 空切片会让第二次调用抛 RuntimeError，直接从 transcribe_sections 冒出去。
+        def flush_tifa() -> None:
+            if not tifa_pending:
+                return
             try:
+                # 正常全曲同一语言；若混唱切了语言，按当前语言分组批跑保持顺序
+                start_idx = 0
+                while start_idx < len(tifa_pending):
+                    batch_lang = tifa_pending[start_idx][3]
+                    end_idx = start_idx + 1
+                    while end_idx < len(tifa_pending) and tifa_pending[end_idx][3] == batch_lang:
+                        end_idx += 1
+                    chunk = [(clip, text, offset)
+                             for clip, text, offset, _ in tifa_pending[start_idx:end_idx]]
+                    run.chars.extend(
+                        self._align_with_tifa(chunk, run, wanted_language, batch_lang))
+                    start_idx = end_idx
+            finally:
+                for clip, _text, _offset, _lang in tifa_pending:
+                    clip.unlink(missing_ok=True)
+                tifa_pending.clear()
+
+        def qwen_stamps(clip: Path, text: str, align_lang: str, existing: Any) -> Any:
+            if existing is not None:
+                return existing
+            aligner = getattr(self._model, "forced_aligner", None)
+            if aligner is None or not text:
+                return existing
+            try:
+                aligned = aligner.align(str(clip), text, [align_lang])
+                return aligned[0] if isinstance(aligned, (list, tuple)) and aligned else aligned
+            except Exception as exc:                  # noqa: BLE001 - 单段对齐失败不拖垮整首
+                run.warnings.append(f"Qwen 对齐失败：{type(exc).__name__}: {str(exc)[:160]}")
+                return None
+
+        try:
+            for index, section in enumerate(sections):
+                if progress:
+                    progress({"stage": "asr", "index": index + 1, "total": len(sections),
+                              "start": section.start, "end": section.end})
+                clip = self._extract(audio, section, work / f"slice-{index:03d}.wav",
+                                     tifa=tifa_mode)
+                # **跳过冗余 Qwen 对齐**：只要 TIFA 接管且当前并非已确认的 Qwen 独占曲目，
+                # 就先不跑 Qwen3-ForcedAligner；真遇到日/韩片段再按需补对齐（mock 模型无
+                # forced_aligner 时维持按语言预取时间戳的兼容行为）。
+                want_timestamps = (
+                    self.config.aligner_model is not None
+                    and (
+                        not tifa_mode
+                        or (not has_inline_aligner and (
+                            mode in ("ja", "ko")
+                            or wanted_language in (None, "Japanese", "Korean")
+                        ))
+                    )
+                )
+                tokens = int(min(self.config.max_new_tokens_cap,
+                                 max(64, section.seconds * self.config.tokens_per_second)))
+                # 两次尝试（带/不带 max_new_tokens）都要被同一个 except 兜住：
+                # 把重试写在 `except TypeError:` 里面的话，**重试自己抛的异常会逃出去**，
+                # 变成整个任务的失败，而不是"这一段没识别出来"的告警。实测踩过：
+                # 空切片会让第二次调用抛 RuntimeError，直接从 transcribe_sections 冒出去。
                 try:
-                    results = self._model.transcribe(
-                        audio=str(clip), language=wanted_language,
-                        return_time_stamps=want_timestamps, max_new_tokens=tokens)
-                except TypeError:
-                    # 某些版本不接受 max_new_tokens
-                    results = self._model.transcribe(
-                        audio=str(clip), language=wanted_language,
-                        return_time_stamps=want_timestamps)
-            except Exception as exc:
-                run.warnings.append(
-                    f"切片 {section.start:.1f}-{section.end:.1f}s 识别失败："
-                    f"{type(exc).__name__}: {str(exc)[:160]}")
-                continue
+                    try:
+                        results = self._model.transcribe(
+                            audio=str(clip), language=wanted_language,
+                            return_time_stamps=want_timestamps, max_new_tokens=tokens)
+                    except TypeError:
+                        # 某些版本不接受 max_new_tokens
+                        results = self._model.transcribe(
+                            audio=str(clip), language=wanted_language,
+                            return_time_stamps=want_timestamps)
+                except Exception as exc:
+                    clip.unlink(missing_ok=True)
+                    run.warnings.append(
+                        f"切片 {section.start:.1f}-{section.end:.1f}s 识别失败："
+                        f"{type(exc).__name__}: {str(exc)[:160]}")
+                    continue
 
-            result = results[0] if isinstance(results, (list, tuple)) else results
-            text = (getattr(result, "text", "") or "").strip()
-            run.language = run.language or getattr(result, "language", None)
-            run.slices += 1
-            if text:
-                run.text += text
-            stamps = getattr(result, "time_stamps", None)
-            if tifa_mode:
+                result = results[0] if isinstance(results, (list, tuple)) else results
+                text = (getattr(result, "text", "") or "").strip()
+                run.language = run.language or getattr(result, "language", None)
+                run.slices += 1
                 if text:
-                    # **每段实时检查语种**：避免英文开头的韩语歌（如 K-POP）在首段把 mode
-                    # 锁死成 tifa，导致后面出现的韩文段被喂给 TIFA 吞字；同时纯英文段保留 TIFA。
-                    slice_mode = self._pick_align_mode(text)
-                    if slice_mode in ("ja", "ko"):
-                        mode = slice_mode
-                        name = "日语" if slice_mode == "ja" else "韩语"
-                        if not self._qwen_aligner_ready():
-                            raise JaAlignerMissing(
-                                f"识别出来是**{name}**，但没装{name}对齐器（随包的 TIFA 不支持{name}）。"
-                                "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
-                        if not run.warnings or f"{name}：" not in "".join(run.warnings):
-                            run.warnings.append(f"{name}：TIFA 不支持{name} G2P，这次用 Qwen 对齐器")
-                        run.chars.extend(self._chars_from_stamps(stamps, section.start))
-                    elif mode in ("ja", "ko"):
-                        if _is_pure_latin_text(text):
-                            en_chars = self._align_with_tifa(
-                                [(clip, text, section.start)], run, wanted_language, "en"
-                            )
-                            run.chars.extend(
-                                en_chars if en_chars else self._chars_from_stamps(stamps, section.start)
-                            )
-                        else:
-                            run.chars.extend(self._chars_from_stamps(stamps, section.start))
-                    else:
-                        if mode == "unknown":
+                    run.text += text
+                stamps = getattr(result, "time_stamps", None)
+                if tifa_mode:
+                    if text:
+                        # **每段实时检查语种**：避免英文开头的韩语歌（如 K-POP）在首段把 mode
+                        # 锁死成 tifa，导致后面出现的韩文段被喂给 TIFA 吞字；同时纯英文段保留 TIFA。
+                        slice_mode = self._pick_align_mode(text)
+                        if slice_mode in ("ja", "ko"):
+                            flush_tifa()            # 先把前面攒的 TIFA 段写进 chars，保证时间单调
                             mode = slice_mode
-                        if sticky_lang is None:
-                            # 整首曲定一次语种，避免"一句英文把整段判成 en"
-                            from .tifa_align import guess_language, tifa_language
+                            name = "日语" if slice_mode == "ja" else "韩语"
+                            align_lang = "Japanese" if slice_mode == "ja" else "Korean"
+                            if not self._qwen_aligner_ready():
+                                raise JaAlignerMissing(
+                                    f"识别出来是**{name}**，但没装{name}对齐器（随包的 TIFA 不支持{name}）。"
+                                    "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
+                            if not run.warnings or f"{name}：" not in "".join(run.warnings):
+                                run.warnings.append(f"{name}：TIFA 不支持{name} G2P，这次用 Qwen 对齐器")
+                            stamps = qwen_stamps(clip, text, align_lang, stamps)
+                            run.chars.extend(self._chars_from_stamps(stamps, section.start))
+                            clip.unlink(missing_ok=True)
+                        elif mode in ("ja", "ko"):
+                            if _is_pure_latin_text(text):
+                                # 韩/日混唱里的纯英文段：单独走 TIFA `en`（不走 Qwen 粗对齐）；
+                                # 若 TIFA 没给出边界再按需补 Qwen 兜底，保证不丢词。
+                                flush_tifa()
+                                en_chars = self._align_with_tifa(
+                                    [(clip, text, section.start)], run, wanted_language, "en"
+                                )
+                                if en_chars:
+                                    run.chars.extend(en_chars)
+                                else:
+                                    align_lang = "Japanese" if mode == "ja" else "Korean"
+                                    stamps = qwen_stamps(clip, text, align_lang, stamps)
+                                    run.chars.extend(self._chars_from_stamps(stamps, section.start))
+                                clip.unlink(missing_ok=True)
+                            else:
+                                flush_tifa()
+                                align_lang = "Japanese" if mode == "ja" else "Korean"
+                                stamps = qwen_stamps(clip, text, align_lang, stamps)
+                                run.chars.extend(self._chars_from_stamps(stamps, section.start))
+                                clip.unlink(missing_ok=True)
+                        else:
+                            if mode == "unknown":
+                                mode = slice_mode
+                            if sticky_lang is None:
+                                # 整首曲定一次语种，避免"一句英文把整段判成 en"
+                                from .tifa_align import guess_language, tifa_language
 
-                            sticky_lang = tifa_language(wanted_language or "zh")
-                            script = guess_language(text)
-                            if script != "zh" and sticky_lang == "zh":
-                                sticky_lang = script
-                        run.chars.extend(
-                            self._align_with_tifa([(clip, text, section.start)],
-                                                  run, wanted_language, sticky_lang))
-                    clip.unlink(missing_ok=True)
+                                sticky_lang = tifa_language(wanted_language or "zh")
+                                script = guess_language(text)
+                                if script != "zh" and sticky_lang == "zh":
+                                    sticky_lang = script
+                            tifa_pending.append((clip, text, section.start, sticky_lang))
+                            if len(tifa_pending) >= tifa_batch:
+                                flush_tifa()
+                    else:
+                        clip.unlink(missing_ok=True)
                 else:
+                    run.chars.extend(self._chars_from_stamps(stamps, section.start))
                     clip.unlink(missing_ok=True)
-            else:
-                run.chars.extend(self._chars_from_stamps(stamps, section.start))
+                if on_slice is not None:
+                    on_slice(run, index + 1, len(sections))
+            if tifa_pending:
+                flush_tifa()
+                if on_slice is not None:
+                    on_slice(run, len(sections), len(sections))
+        finally:
+            for clip, _text, _offset, _lang in tifa_pending:
                 clip.unlink(missing_ok=True)
-            if on_slice is not None:
-                on_slice(run, index + 1, len(sections))
+            tifa_pending.clear()
 
         run.elapsed_seconds = time.monotonic() - started
         if torch.cuda.is_available():

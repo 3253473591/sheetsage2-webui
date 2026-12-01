@@ -68,14 +68,13 @@ class EngineConfig:
     cache_dir: str | None = None
     cpu_fallback: bool = True     # GPU 显存不足时自动退回 CPU 重跑
     preset: str = "default"       # default | paper
-    #: 权重的加载精度。`fp32`（默认，= 一直以来的行为）或 `bf16`/`fp16`。
+    #: 权重的加载精度。默认 `bf16`（实测解码提速 ~1.17x、峰值显存 3219 -> 1929 MiB）；
+    #: CPU 跑时自动保持 `fp32`，不支持 bf16 的显卡（16 系/RDNA2）自动落 `fp16`。
     #:
     #: **为什么需要它**：SheetSage2 自己的 `from_pretrained` 明确只接受**单个设备**
     #: （`device_map="auto"` 会被它强转成 `cuda`，多设备会直接报错），所以
     #: ASR 那套"把一部分层放内存"的 offload **在扒谱阶段用不了**。
-    #: 但它认 `torch_dtype`：把权重从 fp32 降到 bf16，显存大约减半
-    #: （实测扒谱阶段峰值 3379MiB -> 见 scripts/probe_asr_offload.py）。小显存卡的唯一杠杆。
-    weights_dtype: str = "fp32"
+    weights_dtype: str = "bf16"
 
 
 def engine_load_kwargs(config: EngineConfig) -> dict[str, Any]:
@@ -169,6 +168,11 @@ class SheetSage2Engine:
 
         kwargs: dict[str, Any] = engine_load_kwargs(self.config)
         weights_dtype = weights_dtype_choice(self.config)
+        # CPU 上不把权重降成 bf16（无硬件加速且易慢）；不支持 bf16 的卡（16 系/RDNA2）落 fp16
+        if weights_dtype != "fp32":
+            from .backend import effective_dtype
+
+            weights_dtype = effective_dtype(weights_dtype, device=wanted, torch_module=torch)
 
         model_path = resolve_model_path(self.config.model_id)
         if Path(model_path).is_dir():

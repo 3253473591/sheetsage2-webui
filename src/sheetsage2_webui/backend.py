@@ -15,8 +15,11 @@
 from __future__ import annotations
 
 import importlib
+import re
+import subprocess
+import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 #: 后端的三种取值 + `unknown`（读不到 torch）。
 BACKEND_CUDA = "cuda"
@@ -115,6 +118,143 @@ def effective_dtype(requested: str, *, device: str,
     if requested == "bf16" and not bf16_supported(torch_module):
         return "fp16"
     return requested
+
+
+def resolve_device(requested: str | None, torch_module: Any | None = None) -> str:
+    """把「设备」参数换成本机真能用的设备：`auto` / `cuda*` 没卡时落到 `cpu`。
+
+    以前歌词识别写死 `cuda:0`：没检测到显卡的机器上，扒谱会自动走 CPU，歌词识别却在
+    `from_pretrained(device_map="cuda:0")` 里直接抛 `No CUDA GPUs are available`——
+    用户看到的就是「CPU 跑歌词识别会崩」。这里统一兜住。
+    """
+    text = str(requested or "auto").strip().lower()
+    if text.startswith("cpu"):
+        return "cpu"
+    torch = _torch(torch_module)
+    try:
+        available = bool(torch is not None and torch.cuda.is_available())
+    except Exception:                                   # noqa: BLE001
+        available = False
+    if not available:
+        return "cpu"
+    if text in ("auto", "cuda", "gpu", ""):
+        return "cuda:0"
+    return text
+
+
+# ---------------------------------------------------------------- 没卡诊断
+#: torch 的 CUDA 大版本 -> 需要的最低 NVIDIA 驱动大版本（Windows/Linux 同口径）。
+#: CUDA 13.x 起底线是 R580；12.x 是 R525（次版本兼容）。
+MIN_DRIVER_FOR_CUDA = {13: 580, 12: 525, 11: 450}
+
+#: torch 的 CUDA 大版本 -> 官方 wheel 编进去的最低算力。cu130 起不再编 Maxwell/Pascal/Volta
+#: （sm_50~sm_70），也就是 GTX 9 系 / 10 系 / Titan V 用不了；16 系 / 20 系（sm_75）起才行。
+#: 只用来在**没卡可用**时解释原因；有卡时以 `torch.cuda.get_arch_list()` 为准。
+MIN_ARCH_FOR_CUDA = {13: (7, 5)}
+
+GPU_OK = "ok"
+GPU_NO_NVIDIA = "no_nvidia"            # nvidia-smi 不存在/读不到：没 N 卡或没装驱动
+GPU_DRIVER_TOO_OLD = "driver_too_old"  # 卡没问题，驱动低于 torch 要求
+GPU_ARCH_UNSUPPORTED = "arch_unsupported"  # 卡太老，这版 torch 没编它的算力
+GPU_CPU_TORCH = "cpu_torch"            # 装成了 CPU 版 torch（没有 CUDA）
+GPU_UNKNOWN = "unknown"                # 驱动、卡都对得上，但 torch 还是说没卡
+
+
+def query_nvidia_smi(runner: Callable[..., Any] | None = None) -> list[dict[str, Any]]:
+    """用 `nvidia-smi` 读显卡名 / 驱动版本 / 算力。读不到就返回空列表（不抛异常）。
+
+    不依赖 torch：torch 认不出卡时，正是要靠它说清楚「卡在不在、驱动几版」。
+    """
+    run = runner or subprocess.run
+    flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # CREATE_NO_WINDOW
+    try:
+        result = run(["nvidia-smi", "--query-gpu=name,driver_version,compute_cap",
+                      "--format=csv,noheader"], capture_output=True, text=True,
+                     timeout=8, check=False, **flags)
+    except Exception:                                   # noqa: BLE001 - 没装驱动/找不到命令
+        return []
+    if getattr(result, "returncode", 1) != 0:
+        return []
+    gpus: list[dict[str, Any]] = []
+    for line in str(getattr(result, "stdout", "") or "").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        cap = None
+        if len(parts) > 2:
+            match = re.match(r"^(\d+)\.(\d+)$", parts[2])
+            cap = (int(match.group(1)), int(match.group(2))) if match else None
+        gpus.append({"name": parts[0], "driver": parts[1], "compute_cap": cap})
+    return gpus
+
+
+def _major(version: str | None) -> int | None:
+    match = re.match(r"^\s*(\d+)", str(version or ""))
+    return int(match.group(1)) if match else None
+
+
+def diagnose_gpu(*, cuda_available: bool, torch_cuda: str | None,
+                 hip: str | None = None,
+                 gpus: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """**为什么**没用上显卡，给一句能照做的话。纯函数（安装器在没有 torch 的解释器里也能调）。
+
+    返回 ``{"reason", "title", "detail", "gpu", "driver", "need_driver"}``。
+    """
+    info: dict[str, Any] = {"reason": GPU_OK, "title": "", "detail": "",
+                            "gpu": None, "driver": None, "need_driver": None}
+    if cuda_available:
+        return info
+    if hip:                                             # A 卡环境：nvidia-smi 不适用
+        info.update(reason=GPU_UNKNOWN, title="ROCm 环境没检测到 A 卡",
+                    detail="按 docs/ROCm试用说明.md 检查显卡型号和 AMD 驱动版本")
+        return info
+    gpus = gpus or []
+    if not gpus:
+        info.update(reason=GPU_NO_NVIDIA, title="没检测到 NVIDIA 显卡",
+                    detail="没有 N 卡（或没装 N 卡驱动）就只能用 CPU 跑；有 N 卡请先装官方驱动")
+        return info
+    gpu = gpus[0]
+    info.update(gpu=gpu["name"], driver=gpu["driver"])
+    cuda_major = _major(torch_cuda)
+    if cuda_major is None:
+        info.update(reason=GPU_CPU_TORCH, title=f"检测到 {gpu['name']}，但装的是 CPU 版 torch",
+                    detail="重跑一次 01_install.bat 修复环境（它会装带 CUDA 的 torch）")
+        return info
+    need = MIN_DRIVER_FOR_CUDA.get(cuda_major)
+    info["need_driver"] = need
+    driver_major = _major(gpu["driver"])
+    if need is not None and driver_major is not None and driver_major < need:
+        info.update(
+            reason=GPU_DRIVER_TOO_OLD,
+            title=f"检测到 {gpu['name']}，但显卡驱动 {gpu['driver']} 太旧",
+            detail=(f"本包的 torch 基于 CUDA {torch_cuda}，要求 NVIDIA 驱动 ≥ {need}。"
+                    f"到 NVIDIA 官网或 GeForce Experience / NVIDIA App 升级驱动后重启服务即可"),
+        )
+        return info
+    min_arch = MIN_ARCH_FOR_CUDA.get(cuda_major)
+    cap = gpu.get("compute_cap")
+    if min_arch is not None and cap is not None and tuple(cap) < min_arch:
+        info.update(
+            reason=GPU_ARCH_UNSUPPORTED,
+            title=f"{gpu['name']}（算力 {cap[0]}.{cap[1]}）太老，这版 torch 不支持",
+            detail=(f"CUDA {torch_cuda} 版 torch 只支持 16/20 系及更新的卡"
+                    f"（算力 ≥ {min_arch[0]}.{min_arch[1]}），只能用 CPU 跑"),
+        )
+        return info
+    info.update(reason=GPU_UNKNOWN, title=f"检测到 {gpu['name']}，但 torch 用不上它",
+                detail=(f"驱动 {gpu['driver']} 版本够用；试试重启电脑，或重跑 01_install.bat "
+                        f"修复环境，仍不行就把诊断包发出来"))
+    return info
+
+
+def gpu_diagnosis(torch_module: Any | None = None,
+                  smi_runner: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """当前进程的显卡诊断（`detect_backend` + `nvidia-smi`）。有卡时不跑 nvidia-smi。"""
+    backend = detect_backend(torch_module)
+    available = backend["kind"] in (BACKEND_CUDA, BACKEND_ROCM)
+    gpus = [] if available or backend["hip"] else query_nvidia_smi(smi_runner)
+    return diagnose_gpu(cuda_available=available, torch_cuda=backend["cuda"],
+                        hip=backend["hip"], gpus=gpus)
 
 
 # ---------------------------------------------------------------- 双环境

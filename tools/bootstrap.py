@@ -315,7 +315,20 @@ def step_selfcheck(manifest: dict, model_results: list[dict], *,
         if torch_info["cuda"]:
             say(f"    GPU  {torch_info['gpu']}")
         else:
-            say("    [!] CUDA 不可用：能跑，但全曲扒谱会非常慢（多半是显卡驱动太旧）")
+            # 顺手查一次 nvidia-smi：30/40/50 系认不出卡绝大多数是驱动低于 cu130 的 R580 底线
+            sys.path.insert(0, str(ROOT / "src"))
+            try:
+                from sheetsage2_webui.backend import diagnose_gpu, query_nvidia_smi
+
+                why = diagnose_gpu(cuda_available=False,
+                                   torch_cuda=torch_info.get("cuda_version"),
+                                   gpus=query_nvidia_smi())
+                say(f"    [!] CUDA 不可用：{why['title']}")
+                if why.get("detail"):
+                    say(f"        {why['detail']}")
+                report["gpu_diagnosis"] = why
+            except Exception:
+                say("    [!] CUDA 不可用：能跑，但全曲扒谱会非常慢（多半是显卡驱动太旧）")
     else:
         say("    [!] torch 自检失败：")
         say((result.stderr or "").strip()[-500:])

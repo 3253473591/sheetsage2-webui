@@ -20,9 +20,23 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from ..backend import (BACKEND_CPU, BACKEND_UNKNOWN, backend_label, bf16_supported,
-                       detect_backend)
+from ..backend import (BACKEND_CPU, BACKEND_UNKNOWN, GPU_CPU_TORCH, GPU_DRIVER_TOO_OLD,
+                       GPU_UNKNOWN, backend_label, bf16_supported, detect_backend,
+                       gpu_diagnosis)
 from ..bootstrap import PROJECT_ROOT, find_ffmpeg
+
+#: 没卡诊断要跑一次 nvidia-smi（~0.1~1s），`/api/env` 会被反复拉，缓存住。
+_GPU_DIAGNOSIS: dict[str, Any] | None = None
+
+
+def _gpu_diagnosis() -> dict[str, Any]:
+    global _GPU_DIAGNOSIS
+    if _GPU_DIAGNOSIS is None:
+        try:
+            _GPU_DIAGNOSIS = gpu_diagnosis()
+        except Exception:                               # noqa: BLE001 - 诊断不能拖垮预检
+            _GPU_DIAGNOSIS = {}
+    return _GPU_DIAGNOSIS
 
 #: 扒谱权重目录（`resolve_model_path` 优先认它）。缺了会自动退到 HuggingFace 仓库 id。
 SHEETSAGE_MODEL_DIR = PROJECT_ROOT / "models" / "SheetSage2"
@@ -155,15 +169,20 @@ def preflight(data_root: str | Path | None = None) -> list[dict[str, Any]]:
                        "只想扒谱可以忽略"),
         })
 
-    # 5. 显卡：没卡就 CPU 跑，会很慢，提前说一声。
+    # 5. 显卡：没卡就 CPU 跑，会很慢，提前说一声；**并说清楚为什么没卡**——
+    #    「明明是 30 系却检测不到」多半是驱动低于 cu130 的 R580 底线，光说"检查驱动"没人会照做。
     cuda = cuda_available()
     if cuda:
         checks.append({"key": "cuda", "level": "ok", "title": "检测到显卡（CUDA）"})
     else:
+        why = _gpu_diagnosis()
+        fixable = why.get("reason") in (GPU_DRIVER_TOO_OLD, GPU_CPU_TORCH, GPU_UNKNOWN)
         checks.append({
-            "key": "cuda", "level": "info",
-            "title": "没检测到显卡，会用 CPU 跑（一首歌约 30~60 分钟）",
-            "detail": "把「设备」留在自动即可；有 N 卡的话检查驱动",
+            "key": "cuda", "level": "warn" if fixable else "info",
+            "title": ((why.get("title") or "没检测到显卡")
+                      + "，现在会用 CPU 跑（一首歌约 30~60 分钟）"),
+            "detail": why.get("detail") or "把「设备」留在自动即可；有 N 卡的话检查驱动",
+            "reason": why.get("reason"),
         })
 
     # 6. 磁盘剩余：< 2GB 变黄。

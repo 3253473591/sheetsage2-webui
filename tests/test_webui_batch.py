@@ -744,3 +744,50 @@ def test_lrc_with_tifa_does_not_load_the_asr_model(tmp_path, monkeypatch):
     assert RunnerSession._align_only_engine(japanese, config, None) is None
     assert RunnerSession._align_only_engine(None, config, "Chinese") is None
 
+
+def test_batch_scheduler_runs_all_transcribes_before_lyrics(tmp_path):
+    """批量模式分阶段调度：先把待跑曲目的「扒谱」全部跑完，再集中跑「歌词识别」。"""
+    from sheetsage2_webui.webui.jobs import JobManager
+
+    calls: list[tuple[str, str]] = []
+
+    def tr(job, progress):
+        calls.append(("transcribe", job.name))
+        if job.name == "02":
+            raise RuntimeError("02 坏了")
+        write_artifacts(job.out_dir)
+        return {"detail": {}}
+
+    def ly(job, progress):
+        calls.append(("lyrics", job.name))
+        return fake_lyrics(job, progress)
+
+    folder = tmp_path / "专辑"
+    jobs = []
+    manager = JobManager(tmp_path / "data", runners={"transcribe": tr, "lyrics": ly},
+                         probe_upload=False)
+    try:
+        manager.pause()
+        for name in ("01", "02", "03"):
+            jobs.append(manager.create_from_path(
+                write(folder / f"{name}.wav"), plan=("transcribe", "lyrics")))
+        manager.resume()
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if all(job.state in ("done", "failed") for job in jobs):
+                break
+            time.sleep(0.05)
+
+        states = {job.name: job.state for job in jobs}
+        assert states == {"01": "done", "02": "failed", "03": "done"}
+        assert calls == [
+            ("transcribe", "01"),
+            ("transcribe", "02"),
+            ("transcribe", "03"),
+            ("lyrics", "01"),
+            ("lyrics", "03"),
+        ]
+    finally:
+        manager.shutdown()
+
