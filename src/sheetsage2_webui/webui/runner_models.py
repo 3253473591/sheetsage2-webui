@@ -132,6 +132,9 @@ class AsrProvider:
         aligner = str(job.options.get("aligner") or "").strip().lower()
         if aligner and aligner != config.aligner:
             config = replace(config, aligner=aligner)
+        ko_aligner = str(job.options.get("ko_aligner") or "").strip().lower()
+        if ko_aligner in ("tifa", "qwen") and ko_aligner != config.ko_aligner:
+            config = replace(config, ko_aligner=ko_aligner)
         # 用户在页面上把「设备」改成 CPU 时，歌词识别也要跟着走 CPU，不能硬顶 cuda:0
         wanted_device = str(job.options.get("device") or "").strip().lower()
         if wanted_device == "cpu" and config.device != "cpu":

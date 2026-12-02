@@ -312,6 +312,27 @@ def test_retime_lines_by_chars_keeps_english_words_intact():
     assert retimed[1].start == pytest.approx(1.6)
 
 
+def test_anchor_lyric_lines_matches_japanese_kanji_against_tifa_hiragana():
+    """无时间戳日语 TXT：官方汉字行能与 TIFA 一阶段产出的逐拍平假名准确锚定。"""
+    import importlib.util
+    from sheetsage2_webui.asr import LyricLine
+    from sheetsage2_webui.lyrics import anchor_lyric_lines
+
+    if importlib.util.find_spec("fugashi") is None or importlib.util.find_spec("unidic_lite") is None:
+        pytest.skip("需要 fugashi + unidic-lite")
+    official = [LyricLine(-1.0, "君が僕"), LyricLine(-1.0, "好きなもの")]
+    spoken = [
+        Char("き", 1.0, 1.2), Char("み", 1.2, 1.4), Char("が", 1.4, 1.6),
+        Char("ぼ", 1.6, 1.8), Char("く", 1.8, 2.0),
+        Char("す", 5.0, 5.2), Char("き", 5.2, 5.4), Char("な", 5.4, 5.6),
+        Char("も", 5.6, 5.8), Char("の", 5.8, 6.0),
+    ]
+    anchored = anchor_lyric_lines(official, spoken)
+    assert [(line.text, round(line.start, 2)) for line in anchored] == [
+        ("君が僕", 1.0), ("好きなもの", 5.0),
+    ]
+
+
 def test_latin_melisma_stops_before_the_next_word_start():
     """人工规则：延音不得越过下一个词的开始（实测 0 反例）。
 

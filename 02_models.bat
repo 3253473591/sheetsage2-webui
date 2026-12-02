@@ -4,8 +4,9 @@ rem  SheetSage2 Studio - add models later
 rem
 rem  Run this when you want to add a model set to an existing
 rem  install, for example:
-rem    - Japanese / Korean songs (the bundled TIFA aligner has no
-rem      ja/ko G2P, so the optional Qwen aligner is required)
+rem    - optional Korean Qwen aligner fallback (bundled TIFA already
+rem      covers zh/yue/en/ja/ko; Qwen aligner is only for Korean
+rem      comparison and may regress vs TIFA in practice)
 rem    - higher lyric accuracy (bigger ASR model, needs VRAM)
 rem
 rem  It asks the same 1-4 menu as 01_install.bat and only touches

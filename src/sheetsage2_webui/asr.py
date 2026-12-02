@@ -113,8 +113,12 @@ class LyricLine:
 
 
 #: TIFA 语言代码 -> 我们的语言名（LRC 模式写进 lyrics.json 的 language_used 用）。
-TIFA_TO_LANGUAGE = {"zh": "Chinese", "en": "English", "ja": "Japanese",
-                    "yue": "Cantonese", "ko": "Korean"}
+TIFA_TO_LANGUAGE = {
+    "zh": "Chinese", "en": "English", "ja": "Japanese",
+    "yue": "Cantonese", "ko": "Korean",
+    "de": "German", "fr": "French", "it": "Italian",
+    "es": "Spanish", "pt": "Portuguese", "ru": "Russian",
+}
 
 
 def parse_lrc(text: str) -> list[LyricLine]:
@@ -395,6 +399,12 @@ LANGUAGE_CHOICES: tuple[tuple[str, str], ...] = (
     ("Japanese", "日语"),
     ("Cantonese", "粤语"),
     ("Korean", "韩语"),
+    ("Spanish", "西班牙语"),
+    ("German", "德语"),
+    ("Italian", "意大利语"),
+    ("French", "法语"),
+    ("Portuguese", "葡萄牙语"),
+    ("Russian", "俄语"),
 )
 
 #: 界面上"自动"的各种写法（含 CLI 里常见的 auto）。
@@ -428,6 +438,9 @@ class AsrConfig:
     #: 选了 tifa 但权重不在时**自动退回 qwen**，只是多一条告警——不能因为缺个可选
     #: 模型就把整条歌词链路做死。
     aligner: str = "tifa"
+    #: 韩语对齐器选择：`"tifa"`（默认，纯 Python `korean-en` 映射至 ARPAbet，零外部依赖）
+    #: 或 `"qwen"`（可选，使用 1.75GB Qwen3-ForcedAligner-0.6B）。
+    ko_aligner: str = "tifa"
     #: TIFA 权重（`model.pt`）。只在不空、且 `aligner="tifa"` 时用。
     tifa_model: str | Path | None = None
     tifa_precision: str = "16-mixed"
@@ -702,22 +715,23 @@ class AsrEngine:
         return True, ""
 
     @staticmethod
-    def _pick_align_mode(text: str) -> str:
-        """第一次拿到文字时定语种：日语若本机有 UniDic+fugashi 则走 TIFA 声学逐拍对齐，
-        否则与韩语一样走 Qwen 对齐器；中/粤/英默认走 TIFA。
+    def _pick_align_mode(text: str, ko_aligner: str = "tifa") -> str:
+        """第一次拿到文字时定语种：
+        - 日语：本机有 UniDic+fugashi 时走 TIFA 声学逐拍对齐，否则走 Qwen；
+        - 韩语：默认走 TIFA（纯 Python `korean-en`），仅显式选 `ko_aligner="qwen"` 时走 Qwen；
+        - 中/粤/英：默认走 TIFA。
 
         ASR 经常把日文歌判成 Chinese，所以**看字**（假名/谚文）而不是看它报的语言。
         """
         from .tifa_align import guess_language
 
         script = guess_language(text)
-        if script in ("ja", "ko"):
-            if script == "ja":
-                from .tifa_align import ja_g2p_available
+        if script == "ja":
+            from .tifa_align import ja_g2p_available
 
-                if ja_g2p_available():
-                    return "tifa"
-            return script
+            return "tifa" if ja_g2p_available() else "ja"
+        if script == "ko":
+            return "ko" if str(ko_aligner or "tifa").strip().lower() == "qwen" else "tifa"
         return "tifa"
 
     def _qwen_aligner_ready(self) -> bool:
@@ -816,14 +830,16 @@ class AsrEngine:
         （罕见：它可能把缩写拆开）时就退回它给的字面。
         日语直接保留 TIFA 声学解码出的逐拍平假名（与混唱英文词），不要用原汉字覆盖。
         """
-        if str(language) in ("ja", "jpn"):
+        if str(language) in ("ja", "jpn", "ko"):
             return []
-        units = text.split() if language == "en" else list(text)
-        if language == "en":
+        word_lang = language in ("en", "de", "fr", "it", "es", "pt", "ru")
+        units = text.split() if word_lang else list(text)
+        if word_lang:
             # 识别结果里带标点（"sea,"）和孤立符号（"-" / "+"）的都要清掉：
             # 前者不该进歌词，后者会被误当成一个「词」占掉一个音。
             units = [unit for unit in units if unit not in ("-", "+", "—", "–")]
-            units = [unit.strip('.,;:!?"\'()[]{}') for unit in units]
+            units = [unit.strip('.,;:!?"\'()[]{}¿¡«»') for unit in units]
+            units = [unit for unit in units if unit]
         return units if len(units) == len(spans) else []
 
     def _align_lines_with_qwen_aligner(
@@ -1014,7 +1030,11 @@ class AsrEngine:
 
             if ja_g2p_available():
                 return "tifa", sticky          # 本机有 UniDic + fugashi：日语走 TIFA 声学逐拍对齐
-        return ("qwen" if sticky in ("ja", "ko") else "tifa"), sticky
+        if sticky == "ko":
+            if str(self.config.ko_aligner or "tifa").strip().lower() != "qwen":
+                return "tifa", sticky          # 韩语默认走 TIFA（纯 Python korean-en）
+            return "qwen", sticky
+        return ("qwen" if sticky == "ja" else "tifa"), sticky
 
     def lrc_aligner_kind(self, text: str, language: str | None = None) -> str:
         """`"tifa"` / `"qwen"`：见 :meth:`_lrc_route`。
@@ -1199,19 +1219,22 @@ class AsrEngine:
         #: 逐段对齐：`unknown` → 还没遇到带文字的切片；`tifa` 边走边出；
         #: `ja`/`ko` 表示曲目含需走 Qwen 时间戳的切片（纯英文切片仍优先走 TIFA `en`）。
         mode = "unknown"
-        # **日语/韩语专用**：日语在本机同时具备 UniDic + fugashi 时走 TIFA 声学逐拍对齐
-        # （产出平假名モーラ，可直接进 SynthV）；否则与韩语一起走 Qwen 对齐器。
+        # **日语/韩语专用**：
+        # - 日语：本机具备 UniDic(或 unidic-lite) + fugashi 时走 TIFA 声学逐拍对齐；
+        # - 韩语：默认走 TIFA（纯 Python korean-en 映射至 ARPAbet），仅显式选 ko_aligner="qwen" 时走 Qwen。
         if tifa_mode and wanted_language in ("Japanese", "Korean"):
             from .tifa_align import ja_g2p_available
 
             if wanted_language == "Japanese" and ja_g2p_available():
                 run.warnings.append("日语：使用本地 UniDic 词典，TIFA 声学逐拍对齐")
+            elif wanted_language == "Korean" and str(self.config.ko_aligner or "tifa").strip().lower() != "qwen":
+                run.warnings.append("韩语：使用 TIFA 近似音素对齐（korean-en，零外部依赖）")
             else:
                 name = "日语" if wanted_language == "Japanese" else "韩语"
                 if not self._qwen_aligner_ready():
                     raise JaAlignerMissing(
-                        f"这首歌指定为{name}，但没装{name}对齐器（未检测到本地日语 G2P / 随包 TIFA 不支持{name}）。"
-                        "双击 02_models.bat，选 2（日语/韩语特供）补下模型，再重跑「识别歌词」。")
+                        f"这首歌指定为{name}且选择了 Qwen 对齐器，但本机未安装 Qwen 对齐器模型。"
+                        "双击 02_models.bat，选 2 下载 Qwen 对齐器，或切回默认 TIFA 再重跑「识别歌词」。")
                 mode = "ja" if wanted_language == "Japanese" else "ko"
                 run.warnings.append(f"{name}：本次使用 Qwen 对齐器（纯英文段落仍走 TIFA）")
         #: 整首曲定一次的 TIFA 语种（见下面的 sticky_lang）
@@ -1309,7 +1332,7 @@ class AsrEngine:
                     if text:
                         # **每段实时检查语种**：避免英文开头的韩语歌（如 K-POP）在首段把 mode
                         # 锁死成 tifa，导致后面出现的韩文段被喂给 TIFA 吞字；同时纯英文段保留 TIFA。
-                        slice_mode = self._pick_align_mode(text)
+                        slice_mode = self._pick_align_mode(text, self.config.ko_aligner)
                         if slice_mode in ("ja", "ko"):
                             flush_tifa()            # 先把前面攒的 TIFA 段写进 chars，保证时间单调
                             mode = slice_mode
@@ -1352,10 +1375,18 @@ class AsrEngine:
                                 # 整首曲定一次语种，避免"一句英文把整段判成 en"
                                 from .tifa_align import guess_language, tifa_language
 
-                                sticky_lang = tifa_language(wanted_language or "zh")
+                                asr_reported = getattr(result, "language", None)
+                                sticky_lang = tifa_language(wanted_language or asr_reported or "zh")
                                 script = guess_language(text)
                                 if script != "zh" and sticky_lang == "zh":
                                     sticky_lang = script
+                                # 拉丁欧语文本若 ASR 明确报出具体语种（German/French/…），优先采信
+                                if wanted_language is None and asr_reported:
+                                    rep_code = tifa_language(asr_reported, default="")
+                                    if rep_code in ("de", "fr", "it", "es", "pt", "ru") and script in (
+                                        "en", "de", "fr", "it", "es", "pt", "ru"
+                                    ):
+                                        sticky_lang = rep_code
                             tifa_pending.append((clip, text, section.start, sticky_lang))
                             if len(tifa_pending) >= tifa_batch:
                                 flush_tifa()

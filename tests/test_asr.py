@@ -440,28 +440,64 @@ def _no_unidic(monkeypatch, tmp_path):
     monkeypatch.setenv("SHEETSAGE_UNIDIC_DIR", str(tmp_path / "no-such-unidic"))
 
 
-def test_pick_align_mode_routes_korean_to_qwen(tmp_path, monkeypatch):
+def test_pick_align_mode_routes_korean_default_tifa_and_optional_qwen(tmp_path, monkeypatch):
     _no_unidic(monkeypatch, tmp_path)
-    """韩文不能被当成中文交给 TIFA。"""
+    """韩文默认走 TIFA（纯 Python korean-en），仅显式选 ko_aligner='qwen' 时走 Qwen。"""
     from sheetsage2_webui.asr import AsrEngine
 
-    assert AsrEngine._pick_align_mode("사랑해요") == "ko"
+    assert AsrEngine._pick_align_mode("사랑해요") == "tifa"
+    assert AsrEngine._pick_align_mode("사랑해요", ko_aligner="qwen") == "ko"
     assert AsrEngine._pick_align_mode("君が僕") == "ja"
     assert AsrEngine._pick_align_mode("你好世界") == "tifa"
 
-def test_lrc_mode_refuses_korean_instead_of_using_chinese():
-    """韩文 LRC 不能退化成"按中文 G2P 跑"——必须报错让用户走 Qwen 对齐器。"""
+def test_lrc_mode_korean_qwen_requires_qwen_aligner_when_explicitly_selected():
+    """显式选择 ko_aligner='qwen' 但未装 Qwen 对齐器时应报错提示。"""
     from sheetsage2_webui.asr import (AsrConfig, AsrEngine, JaAlignerMissing,
                                       LyricLine, Section)
 
-    engine = AsrEngine(AsrConfig(asr_model="x", aligner_model=None, language="Korean"))
+    engine = AsrEngine(AsrConfig(asr_model="x", aligner_model=None, language="Korean",
+                                 ko_aligner="qwen"))
     try:
         engine._transcribe_with_lrc(Path("x.wav"), [Section(0.0, 10.0)],
                                     [LyricLine(0.0, "사랑해")], language="Korean")
     except JaAlignerMissing as exc:
         assert "韩语" in str(exc)
     else:
-        raise AssertionError("韩语 LRC 应该抛 JaAlignerMissing")
+        raise AssertionError("韩语显式选 Qwen 且缺模型时应抛 JaAlignerMissing")
+
+
+def test_korean_en_converter_decomposes_hangul_with_liaison_and_nasalization():
+    """纯 Python korean-en 插件：连音（음악 -> 으 막）、鼻音化（있는 -> 인는）与 7 收音映射。"""
+    from sheetsage2_webui.vendor.tifa.plugins.g2p.korean_en import (
+        KoreanEnConverter, decompose_hangul_run,
+    )
+
+    assert decompose_hangul_run("음악") == [("음", "ㅇ", "ㅡ", ""), ("악", "ㅁ", "ㅏ", "k")]
+    assert decompose_hangul_run("있는") == [("있", "ㅇ", "ㅣ", "n"), ("는", "ㄴ", "ㅡ", "n")]
+    conv = KoreanEnConverter()
+    words = conv.convert("사랑해")
+    assert [w.text for w in words] == ["사", "랑", "해"]
+    assert words[0].readings[0].paths[0][0].phonemes == ["s", "aa"]
+    assert words[1].readings[0].paths[0][0].phonemes == ["l", "aa", "ng"]
+    assert words[2].readings[0].paths[0][0].phonemes == ["hh", "eh"]
+
+
+def test_guess_language_detects_six_european_languages_and_euro_en_plugin():
+    """自动语种判定：西里尔俄语 100% 独立，德/法/意/西/葡通过特征字符+高频词与英语区分。"""
+    from sheetsage2_webui.tifa_align import guess_language
+    from sheetsage2_webui.vendor.tifa.plugins.g2p.euro_en import g2p_fr_variants, g2p_ru
+
+    assert guess_language("Базовый минимум и всё хорошо") == "ru"
+    assert guess_language("Der Jäger der Zeit ist nicht für dich") == "de"
+    assert guess_language("Je suis dans la nuit sans toi c'est tout") == "fr"
+    assert guess_language("Siamo chi siamo non per questo tutto") == "it"
+    assert guess_language("Para tu amor tengo todo mi corazón") == "es"
+    assert guess_language("Não sei o que você faz com tudo isso") == "pt"
+    assert guess_language("Never gonna give you up and let you down") == "en"
+    # 法语词尾不带重音的 -e 产出「静音 / 唱出 ax」双路径
+    fr_vars = g2p_fr_variants("chante")
+    assert len(fr_vars) == 2 and fr_vars[1][-1] == "ax"
+    assert "aa" in g2p_ru("мама")
 
 def test_explode_cjk_items_splits_hangul_words():
     """Qwen 对齐器对韩语给词级时间戳，必须拆成音节（否则 69% 的字没时间）。"""
@@ -493,8 +529,10 @@ def test_lrc_aligner_kind_picks_qwen_for_japanese_and_korean(tmp_path, monkeypat
     assert engine.lrc_aligner_kind("君が僕の心臓じゃないせいで", None) == "qwen"
     # 用户显式指定日语时也要走对齐器（哪怕字面是汉字）
     assert engine.lrc_aligner_kind("晚风停在旧站台", "Japanese") == "qwen"
-    # 韩语始终要 Qwen（TIFA 1.0 没有韩语 G2P）
-    assert engine.lrc_aligner_kind("사랑해요", "Korean") == "qwen"
+    # 韩语默认走 TIFA（korean-en），仅显式选 ko_aligner="qwen" 时走 Qwen
+    assert engine.lrc_aligner_kind("사랑해요", "Korean") == "tifa"
+    ko_qwen = AsrEngine(AsrConfig(asr_model=tmp_path, ko_aligner="qwen"))
+    assert ko_qwen.lrc_aligner_kind("사랑해요", "Korean") == "qwen"
 
     dicdir = tmp_path / "unidic"
     dicdir.mkdir()
@@ -537,6 +575,18 @@ def test_unidic_dir_detection_and_ja_routing(tmp_path, monkeypatch):
     engine = AsrEngine(AsrConfig(asr_model="x", aligner="tifa", language="Japanese"))
     assert engine._lrc_route("こんにちは", "Japanese")[0] == ("tifa" if has_fugashi else "qwen")
     assert AsrEngine._pick_align_mode("こんにちは") == ("tifa" if has_fugashi else "ja")
+
+
+def test_unidic_dir_falls_back_to_unidic_lite_and_sanitizes_jp_punct(monkeypatch):
+    """未配置 models/unidic 时自动回退到 unidic-lite；全角括弧「」会被清洗避免 TIFA 跳过整行。"""
+    import importlib.util
+    from sheetsage2_webui import tifa_align
+
+    monkeypatch.delenv("SHEETSAGE_UNIDIC_DIR", raising=False)
+    if importlib.util.find_spec("unidic_lite") is not None:
+        found = tifa_align.unidic_dir()
+        assert found is not None and (found / "sys.dic").is_file()
+    assert tifa_align._sanitize_tifa_text("「好きなものを」don't stop！") == "好きなものを don't stop"
 
 
 def test_extract_alignment_ja_uses_acoustic_mora_groups_and_skips_sokuon():
@@ -722,7 +772,7 @@ def test_asr_auto_mode_handles_english_intro_then_korean_slice(tmp_path, monkeyp
             self.i += 1
             return [SimpleNamespace(text=txt, language="Korean", time_stamps=stamps)]
 
-    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa"))
+    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa", ko_aligner="qwen"))
     engine._model = FakeModel()
     monkeypatch.setattr(engine, "_tifa_ready", lambda: (True, ""))
     monkeypatch.setattr(engine, "_qwen_aligner_ready", lambda: True)
@@ -820,7 +870,7 @@ def test_transcribe_sections_korean_mixed_calls_qwen_on_demand_and_english_to_ti
             self.i += 1
             return [SimpleNamespace(text=txt, language="Korean", time_stamps=None)]
 
-    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa"))
+    engine = AsrEngine(AsrConfig(asr_model="m", aligner_model="a", aligner="tifa", ko_aligner="qwen"))
     engine._model = FakeModel()
     monkeypatch.setattr(engine, "_tifa_ready", lambda: (True, ""))
     monkeypatch.setattr(engine, "_qwen_aligner_ready", lambda: True)

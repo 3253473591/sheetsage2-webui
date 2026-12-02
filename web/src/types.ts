@@ -56,6 +56,8 @@ export interface ParamGroup {
   options?: ParamChoice[]
   /** 整行（非按钮）的悬停说明——LRC 输入框用。 */
   hint?: string
+  /** 条件显示：仅当同组某参数取值命中 values 时才渲染这一行（如韩语对齐器）。 */
+  when?: { key: string; values: string[] }
 }
 
 /** 两个阶段各自的参数行。 */
@@ -78,6 +80,8 @@ export interface JobOptions {
   /** 段落：`vocal` = 只跑唱段（跳过前奏/间奏/尾奏） / `all` = 全部段落。 */
   skip_instrumental?: string
   language?: string
+  /** 韩语对齐器：`tifa`（默认，40M）/ `qwen`（可选，1.75GB）。 */
+  ko_aligner?: string
   /** 歌词 LRC：文件路径或直接粘贴的 LRC 文本。给了就跳过语音识别，用官方词对齐。 */
   lyrics_lrc?: string
 }

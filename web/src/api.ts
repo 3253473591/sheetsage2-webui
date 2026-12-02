@@ -406,6 +406,7 @@ export function uploadBatchFile(
     lyrics?: string
     batchId?: string
     title?: string
+    options?: JobOptions
     plan?: PhaseKey[]
     expectedTotal?: number
   } = {},
@@ -417,6 +418,9 @@ export function uploadBatchFile(
     if (payload.lyrics) form.append('lyrics', payload.lyrics)
     if (payload.batchId) form.append('batch_id', payload.batchId)
     if (payload.title) form.append('title', payload.title)
+    if (payload.options && Object.keys(payload.options).length) {
+      form.append('options', JSON.stringify(payload.options))
+    }
     if (payload.plan?.length) form.append('plan', payload.plan.join(','))
     if (payload.expectedTotal) form.append('expected_total', String(payload.expectedTotal))
     const request = new XMLHttpRequest()

@@ -193,7 +193,11 @@ export function useBatch(deps: BatchDeps) {
    * 配对规则和扫描一致（`groupForUpload`：按 stem 同名、`.lrc` 优先）；第一个文件由后端
    * 铸一个批次 id，后面每个都带上它——上传顺序就是批次里的顺序。
    */
-  async function uploadFiles(files: File[], folder: string = ''): Promise<string | null> {
+  async function uploadFiles(
+    files: File[],
+    folder: string = '',
+    options?: JobOptions,
+  ): Promise<string | null> {
     const pairs = groupForUpload(files)
     if (!pairs.length) {
       deps.onError('这个文件夹里没有音频（wav / mp3 / flac / m4a…）')
@@ -224,6 +228,7 @@ export function useBatch(deps: BatchDeps) {
           batchId: batchId ?? undefined,
           // 标题由服务端拼「文件夹名 · 月-日 时:分」；没有文件夹名就落到"拖入的文件"
           title: folderName,
+          options,
           plan: ['transcribe', 'lyrics'],
           expectedTotal: expected,
         })

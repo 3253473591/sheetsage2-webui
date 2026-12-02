@@ -7,13 +7,22 @@
  */
 import { computed, ref } from 'vue'
 import * as api from '@/api'
-import { formatSize, formatSpan, lrcBadge, PER_AUDIO_SECOND, PER_SONG_OVERHEAD } from '@/batch'
-import { paramRows, type ParamRow } from '@/params'
-import type { BatchScan, EnvInfo, JobOptions } from '@/types'
+import {
+  formatSize,
+  formatSpan,
+  lrcBadge,
+  PER_AUDIO_SECOND,
+  PER_SONG_OVERHEAD,
+} from '@/batch'
+import { groupForUpload } from '@/drop'
+import { FALLBACK_PARAMS, paramRows, type ParamRow } from '@/params'
+import type { BatchScan, BatchScanItem, EnvInfo, JobOptions } from '@/types'
 
 const props = defineProps<{
   env: EnvInfo | null
   scan: BatchScan | null
+  /** 拖拽文件夹/多文件进来时直接带预览文件列表，跳过路径输入与扫描。 */
+  dropped?: { files: File[]; folderName: string } | null
   scanning: boolean
   busy: boolean
   /** 服务端给的错误（目录不存在、数据目录里、没有音频…） */
@@ -24,6 +33,7 @@ const emit = defineEmits<{
   close: []
   scan: [dir: string]
   start: [payload: { dir: string; options: JobOptions }]
+  startDropped: [payload: { files: File[]; folderName: string; options: JobOptions }]
   error: [message: string]
 }>()
 
@@ -59,17 +69,40 @@ function emitErr(text: string): void {
   emit('error', text)
 }
 
-/** 参数面板：沿用两阶段面板的那套行，但**去掉「歌词LRC」**——批量里它由文件夹决定。 */
+/** 参数面板：沿用两阶段面板的那套行（范围 / 段落 / 语言 + 韩语内联对齐器）。 */
 const rows = computed<ParamRow[]>(() => {
-  const groups = props.env?.params
-  if (!groups) return []
+  const groups = props.env?.params ?? FALLBACK_PARAMS
   return [
     ...paramRows(groups.transcribe, options.value),
     ...paramRows(groups.lyrics, options.value),
-  ].filter((row) => row.key !== 'lyrics_lrc' && row.widget !== 'text')
+  ]
 })
 
-const items = computed(() => props.scan?.items ?? [])
+/** 拖拽模式：直接把拖进来的 File[] 折成与 scan 同结构的预览项。 */
+const droppedItems = computed<BatchScanItem[]>(() => {
+  if (!props.dropped) return []
+  return groupForUpload(props.dropped.files).map((pair) => {
+    const ext = pair.lyrics?.name.toLowerCase().endsWith('.lrc')
+      ? 'lrc'
+      : pair.lyrics
+        ? 'txt'
+        : 'none'
+    return {
+      audio: pair.audio.name,
+      name: pair.name,
+      size: pair.audio.size,
+      duration_seconds: null,
+      lrc: pair.lyrics?.name ?? null,
+      lrc_kind: ext,
+      lrc_lines: 0,
+      problem: null,
+    }
+  })
+})
+
+const isDropped = computed(() => Boolean(props.dropped))
+const hasPreview = computed(() => (isDropped.value ? droppedItems.value.length > 0 : Boolean(props.scan)))
+const items = computed(() => (isDropped.value ? droppedItems.value : (props.scan?.items ?? [])))
 const total = computed(() => items.value.length)
 /** 单批上限（服务端 `/api/env.batch_max`；老服务端没有这个字段就按 100）。 */
 const batchMax = computed(() => props.env?.batch_max ?? 100)
@@ -85,7 +118,14 @@ const estimate = computed(() => {
   return formatSpan(seconds)
 })
 
-const problems = computed(() => props.scan?.problems ?? [])
+const problems = computed(() => {
+  if (isDropped.value) {
+    return total.value > batchMax.value
+      ? [`这次拖进来 ${total.value} 首，超过单批 ${batchMax.value} 首上限；请拆分成几批拖入`]
+      : []
+  }
+  return props.scan?.problems ?? []
+})
 
 function fireScan(): void {
   const value = dir.value.trim()
@@ -99,7 +139,17 @@ function pickOption(key: string, value: string): void {
 }
 
 function start(): void {
-  if (!props.scan || props.busy) return
+  if (props.busy) return
+  if (props.dropped) {
+    if (!droppedItems.value.length || droppedItems.value.length > batchMax.value) return
+    emit('startDropped', {
+      files: props.dropped.files,
+      folderName: props.dropped.folderName,
+      options: options.value,
+    })
+    return
+  }
+  if (!props.scan) return
   emit('start', { dir: dir.value.trim(), options: options.value })
 }
 </script>
@@ -113,40 +163,47 @@ function start(): void {
       </div>
 
       <div class="batch-dlg-body">
-        <div class="path-row">
-          <input
-            v-model="dir"
-            class="path-input"
-            spellcheck="false"
-            placeholder="把文件夹路径粘进来，例如 D:\音乐\2026-11"
-            @keydown.enter="fireScan"
-          >
-          <button class="btn-secondary" :disabled="browsing || browseUnavailable"
-                  :title="browseUnavailable
-                    ? '这个环境弹不了目录选择器（没有图形界面）：请手动粘贴路径'
-                    : '在服务端弹一个原生目录选择器'"
-                  @click="browse">
-            {{ browsing ? '选择中…' : '浏览…' }}
-          </button>
-          <button class="btn-primary" :disabled="!dir.trim() || scanning" @click="fireScan">
-            {{ scanning ? '扫描中…' : '扫描' }}
-          </button>
-        </div>
-        <p class="modal-note" style="margin-top: 6px">
-          只读扫描，不改文件夹；音频会放进各自工程里（同盘硬链接，不占双份空间）。
-          一次最多 <b>{{ batchMax }}</b> 首（多了请分文件夹，分几批跑）。
+        <template v-if="!isDropped">
+          <div class="path-row">
+            <input
+              v-model="dir"
+              class="path-input"
+              spellcheck="false"
+              placeholder="把文件夹路径粘进来，例如 D:\音乐\2026-11"
+              @keydown.enter="fireScan"
+            >
+            <button class="btn-secondary" :disabled="browsing || browseUnavailable"
+                    :title="browseUnavailable
+                      ? '这个环境弹不了目录选择器（没有图形界面）：请手动粘贴路径'
+                      : '在服务端弹一个原生目录选择器'"
+                    @click="browse">
+              {{ browsing ? '选择中…' : '浏览…' }}
+            </button>
+            <button class="btn-primary" :disabled="!dir.trim() || scanning" @click="fireScan">
+              {{ scanning ? '扫描中…' : '扫描' }}
+            </button>
+          </div>
+          <p class="modal-note" style="margin-top: 6px">
+            只读扫描，不改文件夹；音频会放进各自工程里（同盘硬链接，不占双份空间）。
+            一次最多 <b>{{ batchMax }}</b> 首（多了请分文件夹，分几批跑）。
+          </p>
+        </template>
+        <p v-else class="modal-note" style="margin-top: 0">
+          已拖入{{ dropped?.folderName ? `「${dropped.folderName}」` : '' }}，确认下方参数后点开始（一次最多 <b>{{ batchMax }}</b> 首）。
         </p>
 
         <div v-if="error" class="error-box" style="margin-top: 8px">{{ error }}</div>
 
-        <template v-if="scan">
+        <template v-if="hasPreview">
           <div class="scan-summary">
             <span><b>{{ total }}</b> 首</span>
             <span><b>{{ withLyrics }}</b> 首带歌词（LRC/TXT）</span>
             <span :class="{ dim: !withoutLyrics }"><b>{{ withoutLyrics }}</b> 首走语音识别</span>
             <span v-if="estimate">预计 <b>{{ estimate }}</b>（串行）</span>
-            <span class="dim">{{ formatSpan(scan.total_seconds) }} 音频 ·
-              {{ formatSize(scan.items.reduce((s, i) => s + i.size, 0)) }}</span>
+            <span class="dim">
+              <template v-if="scan?.total_seconds">{{ formatSpan(scan.total_seconds) }} 音频 · </template>
+              {{ formatSize(items.reduce((s, i) => s + i.size, 0)) }}
+            </span>
           </div>
 
           <div v-if="withoutLyrics" class="batch-banner warn">
@@ -206,6 +263,18 @@ function start(): void {
                   >
                     {{ item.label }}
                   </button>
+                  <template v-if="row.inline">
+                    <button
+                      v-for="item in row.inline.options"
+                      :key="`${row.inline.key}-${item.value}`"
+                      type="button"
+                      class="tag-btn"
+                      :class="{ active: item.value === row.inline.value }"
+                      @click="pickOption(row.inline.key, item.value)"
+                    >
+                      {{ item.label }}
+                    </button>
+                  </template>
                 </div>
               </template>
               <span class="p-label">歌词源</span>
@@ -220,7 +289,7 @@ function start(): void {
           跑起来是串行：一首跑完自动接下一首，可以随时暂停。
         </span>
         <button class="btn-secondary" @click="emit('close')">取消</button>
-        <button class="btn-primary" :disabled="!scan || busy" @click="start">
+        <button class="btn-primary" :disabled="!hasPreview || total > batchMax || busy" @click="start">
           {{ busy ? '正在建工程…' : `开始 ${total || ''} 首` }}
         </button>
       </div>

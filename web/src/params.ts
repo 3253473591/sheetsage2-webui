@@ -8,7 +8,7 @@
 
 import type { JobOptions, ParamChoice, ParamGroup, ParamSpecs } from '@/types'
 
-/** 面板上的一行：选项 + 当前值。 */
+/** 面板上的一行：选项 + 当前值；`inline` 为紧跟在同行的条件控件（如韩语对齐器）。 */
 export interface ParamRow {
   key: string
   label: string
@@ -16,7 +16,18 @@ export interface ParamRow {
   value: string
   options: ParamChoice[]
   hint?: string
+  inline?: ParamRow
 }
+
+/** 前端隐藏的自动决策参数：后端按环境有啥用啥（GPU 优先、1.7B 优先、有干声用干声、默认量化与 BF16）。 */
+const HIDDEN_PARAM_KEYS = new Set([
+  'dtype',
+  'device',
+  'quantize',
+  'asr_model',
+  'source',
+  'lyrics_lrc',
+])
 
 /** `/api/env` 还没回来时的兜底：版式照原型留着，值用服务端的默认。 */
 export const FALLBACK_PARAMS: ParamSpecs = {
@@ -47,17 +58,33 @@ export const FALLBACK_PARAMS: ParamSpecs = {
     { key: 'language', label: '语言', default: '', widget: 'select',
       options: [{ value: '', label: '自动' }, { value: 'Chinese', label: '中文' },
                 { value: 'English', label: '英语' }, { value: 'Japanese', label: '日语' },
-                { value: 'Cantonese', label: '粤语' }, { value: 'Korean', label: '韩语' }] },
+                { value: 'Cantonese', label: '粤语' }, { value: 'Korean', label: '韩语' },
+                { value: 'Spanish', label: '西班牙语' }, { value: 'German', label: '德语' },
+                { value: 'Italian', label: '意大利语' }, { value: 'French', label: '法语' },
+                { value: 'Portuguese', label: '葡萄牙语' }, { value: 'Russian', label: '俄语' }] },
+    { key: 'ko_aligner', label: '韩语对齐', default: 'tifa',
+      when: { key: 'language', values: ['Korean'] },
+      options: [
+        { value: 'tifa', label: 'TIFA（默认）' },
+        { value: 'qwen', label: 'Qwen（可选）' },
+      ] },
     { key: 'lyrics_lrc', label: '歌词LRC', default: '', widget: 'text',
       hint: '官方歌词 LRC 文件路径（或直接粘贴 LRC 内容）。给了就跳过语音识别，' +
             '用官方词对齐——识别文本靠不住的歌（文言词/合成人声/强伴奏）用这个' },
   ],
 }
 
-/** 一组参数行 -> 要渲染的行（工程没设过的用服务端默认值）。 */
+/** 一组参数行 -> 要渲染的行（隐藏自动决策项；条件项如 `ko_aligner` 内联挂在对应父行后，不单独分行）。 */
 export function paramRows(groups: ParamGroup[] | undefined,
                           options: JobOptions | undefined): ParamRow[] {
-  return (groups ?? []).map((group) => {
+  const list = groups ?? []
+  const valueOf = (key: string): string => {
+    const cur = options?.[key as keyof JobOptions]
+    if (cur !== undefined && cur !== null) return String(cur)
+    const spec = list.find((item) => item.key === key)
+    return spec?.default ?? ''
+  }
+  const toRow = (group: ParamGroup): ParamRow => {
     const current = options?.[group.key as keyof JobOptions]
     return {
       key: group.key,
@@ -67,7 +94,24 @@ export function paramRows(groups: ParamGroup[] | undefined,
       options: group.options ?? [],
       hint: group.hint,
     }
-  })
+  }
+  const rows: ParamRow[] = []
+  const inlineByParent = new Map<string, ParamRow>()
+  for (const group of list) {
+    if (HIDDEN_PARAM_KEYS.has(group.key)) continue
+    if (group.when) {
+      if (group.when.values.includes(valueOf(group.when.key))) {
+        inlineByParent.set(group.when.key, toRow(group))
+      }
+      continue
+    }
+    rows.push(toRow(group))
+  }
+  for (const row of rows) {
+    const child = inlineByParent.get(row.key)
+    if (child) row.inline = child
+  }
+  return rows
 }
 
 /** 某个参数当前值的显示名（日志与"本次用了什么"用；找不到就原样返回）。 */

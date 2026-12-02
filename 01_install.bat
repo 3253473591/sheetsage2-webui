@@ -12,8 +12,8 @@ rem    - create .venv from the bundled runtime\python
 rem    - install torch / torchaudio from the manifest (resumable)
 rem    - pip install the project + deps (Tsinghua mirror)
 rem    - download the models: it ASKS which set to fetch
-rem        1  default (zh / yue / en)     ~4.3 GB  <- recommended
-rem        2  Japanese/Korean extra      +1.7 GB   (Qwen aligner)
+rem        1  default (zh/yue/en/ja/ko)   ~4.3 GB  <- recommended
+rem        2  Korean Qwen aligner (opt)   +1.7 GB  (fallback, may regress vs TIFA)
 rem        3  higher ASR accuracy         +4.5 GB
 rem        4  not now (00_start will remind you next time)
 rem
@@ -22,8 +22,9 @@ rem    01_install.bat              interactive (asks 1-4)
 rem    01_install.bat --check      report only, download nothing
 rem    01_install.bat --models full  everything (~10.4 GB)
 rem
-rem  NOTE: Japanese and Korean lyrics need the optional Qwen forced
-rem  aligner (menu entry 2). The bundled TIFA has no ja/ko G2P.
+rem  NOTE: Bundled TIFA now covers zh/yue/en/ja/ko out of the box.
+rem  Menu entry 2 (Qwen forced aligner) is only an optional fallback
+rem  for Korean comparison and may regress vs TIFA in practice.
 rem
 rem  Power users can still pass --with-1.7b / --with-ja instead of
 rem  picking a menu entry; testers should just pick 1-4.

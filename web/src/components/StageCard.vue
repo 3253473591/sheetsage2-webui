@@ -155,6 +155,20 @@ const etaText = computed(() => {
           >
             {{ item.label }}
           </button>
+          <template v-if="row.inline">
+            <button
+              v-for="item in row.inline.options"
+              :key="`${row.inline.key}-${item.value}`"
+              type="button"
+              class="tag-btn"
+              :class="{ active: item.value === row.inline.value }"
+              :disabled="locked"
+              :title="locked ? lockNote : ''"
+              @click="emit('option', row.inline.key, item.value)"
+            >
+              {{ item.label }}
+            </button>
+          </template>
         </div>
       </template>
       <p v-if="locked" class="param-lock">{{ lockNote || '参数已锁定' }}</p>

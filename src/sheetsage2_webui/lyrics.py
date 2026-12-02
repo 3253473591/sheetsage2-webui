@@ -122,11 +122,20 @@ class LyricFill:
 
 
 def _is_latin(text: str) -> bool:
-    return any("a" <= ch.lower() <= "z" for ch in text)
+    """是否为按空格分词的多音节字母语种（英/德/法/意/西/葡拉丁字母，及俄语西里尔字母）。"""
+    return any(
+        ("a" <= ch.lower() <= "z")
+        or ("\u00c0" <= ch <= "\u024f")
+        or ("\u0400" <= ch <= "\u04ff")
+        for ch in text
+    )
 
 
-#: 英文单词的音节数粗估只当**上限**用：数元音组（y 也算）。
-_EN_VOWEL_GROUPS = re.compile(r"[aeiouy]+")
+#: 字母语种（拉丁含变音 + 西里尔）的元音组正则，粗估音节数上限用。
+_EN_VOWEL_GROUPS = re.compile(
+    r"[aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿœаеёиоуыэюя]+",
+    re.IGNORECASE,
+)
 
 
 def _latin_syllables(text: str) -> int:
@@ -1127,7 +1136,8 @@ def assign_lyrics(
 
 
 _LINE_TOKEN_RE = re.compile(
-    r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7a3]"
+    r"[A-Za-z0-9À-ÖØ-öø-ÿŒœА-Яа-яЁё]+(?:['\u2019-][A-Za-z0-9À-ÖØ-öø-ÿŒœА-Яа-яЁё]+)*"
+    r"|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7a3]"
 )
 
 
@@ -1187,15 +1197,74 @@ def _align_token_sequences(official: Sequence[str],
     return pairs
 
 
+def _ja_line_to_mora_tokens(text: str, tagger: Any) -> list[str]:
+    """把日语官方行（汉字+假名+混唱英文）转成与 TIFA 拍级输出同口径的 token 列表。
+
+    汉字/片假名经 MeCab(UniDic) 转成平假名后按モーラ切分（跳过促音 `っ` 保持与 TIFA
+    `extract_alignment_from_result` 一致），混唱英文词整词保留。
+    """
+    from .tifa_align import _kata_to_hira, split_mora
+
+    tokens: list[str] = []
+    # 把拉丁词和非拉丁片段切开：拉丁词整词保留，日语片段交给 tagger 取读音
+    for part in re.findall(
+        r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*|[^A-Za-z0-9]+",
+        str(text or ""),
+    ):
+        if _is_latin(part):
+            tokens.append(part)
+            continue
+        cleaned = "".join(
+            ch for ch in part
+            if ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff") or ch in "々ー"
+        )
+        if not cleaned:
+            continue
+        if tagger is not None:
+            for node in tagger(cleaned):
+                feat = getattr(node, "feature", None)
+                reading = (getattr(feat, "pron", None) or getattr(feat, "kana", None)
+                           or getattr(node, "surface", ""))
+                hira = _kata_to_hira(str(reading))
+                for mora in split_mora(hira):
+                    if mora and mora not in ("っ", "ー"):
+                        tokens.append(mora)
+        else:
+            for mora in split_mora(_kata_to_hira(cleaned)):
+                if mora and mora not in ("っ", "ー"):
+                    tokens.append(mora)
+    return tokens
+
+
 def _retime_official_with_lines(lines: Sequence[Any], chars: Sequence[Any]
                                 ) -> tuple[list[Any], list[int]]:
     """核心实现：返回 `(对齐后的 AlignedChar 列表, 每个字所属的原始行下标)`。"""
     from .asr import AlignedChar, MAX_REPAIR_CHAR_SECONDS
 
     spoken = [c for c in chars if str(getattr(c, "text", "") or "").strip()]
+    use_ja_mora = _is_mora_split_japanese(spoken)
+    ja_tagger = None
+    if use_ja_mora:
+        try:
+            from .tifa_align import unidic_dir
+
+            dicdir = unidic_dir()
+            if dicdir is not None:
+                import fugashi
+
+                rc = dicdir / "mecabrc"
+                ja_tagger = fugashi.Tagger(f'-r "{rc.as_posix()}" -d "{dicdir.as_posix()}"')
+        except Exception:  # noqa: BLE001 - 无 fugashi/unidic 时退回假名切拍
+            ja_tagger = None
+
     official: list[tuple[int, str]] = []
     for line_index, line in enumerate(lines):
-        for token in _tokenize_lyric_line(getattr(line, "text", "")):
+        raw_text = getattr(line, "text", "")
+        line_tokens = (
+            _ja_line_to_mora_tokens(raw_text, ja_tagger)
+            if use_ja_mora else _tokenize_lyric_line(raw_text)
+        )
+        for token in line_tokens:
             official.append((line_index, token))
     if not official or not spoken:
         return list(chars), [0] * len(chars)

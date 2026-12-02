@@ -91,6 +91,8 @@ const pendingDelete = ref<{ id: string; name: string; message: string } | null>(
 const showTrash = ref(false)
 /** 批量导入弹层（侧栏「批量导入文件夹…」或拖进文件夹时打开）。 */
 const showBatchDialog = ref(false)
+/** 拖拽多文件/文件夹进来时暂存待确认的文件，进 BatchDialog 选好参数再上传开跑。 */
+const droppedBatch = ref<{ files: File[]; folderName: string } | null>(null)
 
 /** 导入备份（G22）：隐藏的 file input，点顶栏按钮时触发。 */
 const backupInput = ref<HTMLInputElement | null>(null)
@@ -247,14 +249,15 @@ async function onDrop(event: DragEvent): Promise<void> {
   // 先判"拖进来的是哪一种"：1 个音频 / 混音+干声 / 批量（见 @/batch 的规则表）
   const kind = classifyDrop(files)
   if (kind === 'batch') {
-    // 拖文件夹：走上传路线（浏览器拿不到绝对路径，只能一个个传）。
-    // 拿不到目录树（浏览器不支持）才回退到"填路径"。
+    // 拖文件夹/多文件：先读文件列表，再弹 BatchDialog 让用户确认参数（范围/段落/语言）后开跑。
     const dropped = await readDroppedFiles(event.dataTransfer)
     if (dropped) {
-      await uploadBatchFiles(dropped.files, dropped.folderName)
+      droppedBatch.value = dropped
+      showBatchDialog.value = true
       return
     }
     error.value = '这个浏览器拿不到文件夹内容：请用「批量导入文件夹…」填路径'
+    droppedBatch.value = null
     showBatchDialog.value = true
     return
   }
@@ -402,7 +405,7 @@ function toggleTheme(): void {
 
             <div v-else-if="!active" class="empty-hint">
               <b>拖入一首歌，开始识别</b>
-              <p>拖进来只是新建工程——先选参数（精度 / 范围 / 量化 / 语言…），再点「开始扒谱」</p>
+              <p>拖进来只是新建工程——先选参数（范围 / 段落 / 语言），再点「开始扒谱」</p>
               <p>整批导入：侧栏「批量导入文件夹…」，里面放歌曲与<em>同名 LRC</em> 即可</p>
               <p>请用<em>含人声的完整混音</em>——伴奏版的中段网格会明显变差</p>
             </div>
@@ -485,15 +488,21 @@ function toggleTheme(): void {
       v-if="showBatchDialog"
       :env="env"
       :scan="batchScanResult"
+      :dropped="droppedBatch"
       :scanning="batchScanning"
       :busy="batchBusy"
       :error="error"
-      @close="showBatchDialog = false"
+      @close="showBatchDialog = false; droppedBatch = null"
       @scan="(dir) => scanBatchDir(dir)"
       @error="showError"
       @start="async (payload) => {
         const id = await startBatch(payload)
         if (id) showBatchDialog = false
+      }"
+      @start-dropped="async (payload) => {
+        showBatchDialog = false
+        droppedBatch = null
+        await uploadBatchFiles(payload.files, payload.folderName, payload.options)
       }"
     />
 

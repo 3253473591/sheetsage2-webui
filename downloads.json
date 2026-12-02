@@ -1,5 +1,5 @@
 {
-  "version": "V2.0.3",
+  "version": "V2.1.0",
   "note": "内测包清单：随包带 Python + ffmpeg，torch 与模型首次运行时按这里下载。",
   "bundled": {
     "python": {
@@ -37,7 +37,7 @@
     }
   ],
   "models": {
-    "note": "对齐器不再默认下载：TIFA 随包带（models/TIFA-1.0），中/粤/英都用它；只有唱日语时才需要 Qwen3-ForcedAligner（TIFA 1.0 没有日语的离线 G2P），用 --with-ja 下。",
+    "note": "对齐器不再默认下载：TIFA 随包带（models/TIFA-1.0），中/粤/英/日/韩全部默认可用；Qwen3-ForcedAligner 仅作韩语可选对比兜底（实测可能倒退），用 --with-ja 才下。",
     "minimal": [
       "m-a-p/SheetSage2",
       "m-a-p/MERT-v2-FullSong",
@@ -91,7 +91,7 @@
         "files": 11,
         "bytes": 1840073172,
         "minimal": false,
-        "note": "只有日语歌需要；中/粤/英由随包的 TIFA 负责"
+        "note": "仅作韩语可选对齐器兜底（实测时间贴合度可能不如默认 TIFA）；中/粤/英/日/韩均由随包 TIFA 默认负责"
       }
     },
     "api": "https://www.modelscope.cn/api/v1/models/{repo}/repo/files?Revision={revision}&Recursive=true"

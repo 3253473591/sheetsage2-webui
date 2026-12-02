@@ -29,7 +29,8 @@ from typing import Any, Sequence
 #: TIFA 官方建议的上下文上限（秒）。切片超过这个就不保证稳定。
 MAX_ALIGN_SECONDS = 50.0
 
-#: 我们的语言名 -> TIFA 的 G2P 语言代码。TIFA 1.0 只覆盖这四种。
+#: 我们的语言名 -> TIFA 的 G2P 语言代码。
+#: 原生支持 zh / en / ja / yue；ko 与 de/fr/it/es/pt/ru 通过纯 Python 插件映射至 en/ ARPAbet。
 LANGUAGE_TO_TIFA = {
     "Chinese": "zh",
     "English": "en",
@@ -37,11 +38,17 @@ LANGUAGE_TO_TIFA = {
     # 粤语：TIFA 的 yue 模型实测覆盖很差（《你唔爱我啦》LRC 只出 227/439 字），
     # 而粤语歌词本来就是汉字，用中文 G2P 反而 370 字。默认走 zh。
     "Cantonese": "zh",
-    # TIFA 1.0 **没有韩语**：这里映射成 `ko`，让调用方能识别“TIFA 不支持、
-    # 要走 Qwen 对齐器”。不映射的话 `tifa_language("Korean")` 会静默落回 `zh`，
-    # 韩文被中文 G2P 处理 → 一个时间戳都出不来。
     "Korean": "ko",
+    "German": "de",
+    "French": "fr",
+    "Italian": "it",
+    "Spanish": "es",
+    "Portuguese": "pt",
+    "Russian": "ru",
 }
+
+EURO_LATIN_LANGUAGES = frozenset({"de", "fr", "it", "es", "pt"})
+APPROX_EN_LANGUAGES = frozenset({"ko", "de", "fr", "it", "es", "pt", "ru"})
 
 _VENDOR = Path(__file__).resolve().parent / "vendor" / "tifa"
 
@@ -68,20 +75,43 @@ def ensure_available() -> None:
         importlib.import_module(name)
 
 
+#: TIFA 的 `filter-punctuation` 不会剥离日文/全角括弧与符号（实测《群青》带 `「」`
+#: 的整行会触发 G2PConversionError 被跳过）；喂给 TIFA 前统一替换成空格，保留英文
+#: ASCII 撇号/连字符与中日韩文字本身。
+_TIFA_STRIP_PUNCT = re.compile(
+    r"[「」『』【】（）〈〉《》〔〕［］｛｝・･…‥—―〜～、。，．！？：；“”‘’〝〟〃※♪♫★☆♡♥\u3000]+"
+)
+
+
+def _sanitize_tifa_text(text: str) -> str:
+    cleaned = _TIFA_STRIP_PUNCT.sub(" ", str(text or ""))
+    return " ".join(cleaned.split())
+
+
 def unidic_dir() -> Path | None:
     """本地 UniDic 词典目录（`sys.dic` + `mecabrc` 都在才算）。
 
-    查找顺序：环境变量 `SHEETSAGE_UNIDIC_DIR` → `models/unidic` → `models/unidic/dicdir`。
-    日文 G2P 需要它（g2pflow 的 `japanese-mecab` 转换器）。
+    查找顺序：
+    1. 环境变量 `SHEETSAGE_UNIDIC_DIR`（显式指定时只认它，便于测试钉死「无词典」）；
+    2. `models/unidic` → `models/unidic/dicdir`；
+    3. pip 安装的 `unidic-lite`（清华源 ~47MB，实测在日语歌词上与 1GB 完整版一致率 98.5% 且快 2.7×）。
     """
     env = os.environ.get("SHEETSAGE_UNIDIC_DIR")
     if env:
         # 显式指定就**只认它**：测试里用这个把"没有词典"钉死，
-        # 也不会因为开发机上装了 models/unidic 而串味。
+        # 也不会因为开发机上装了 unidic-lite / models/unidic 而串味。
         candidates = [Path(env)]
     else:
         root = Path(__file__).resolve().parents[2]
         candidates = [root / "models" / "unidic", root / "models" / "unidic" / "dicdir"]
+        try:
+            import unidic_lite
+
+            lite_dir = getattr(unidic_lite, "DICDIR", None)
+            if lite_dir:
+                candidates.append(Path(lite_dir))
+        except Exception:  # noqa: BLE001 - 未安装 unidic-lite 时静默跳过
+            pass
     for candidate in candidates:
         if not (candidate / "sys.dic").is_file():
             continue
@@ -143,17 +173,92 @@ def tifa_language(language: str | None, *, default: str = "zh") -> str:
     if not language:
         return default
     value = str(language).strip()
-    if value in ("zh", "ja", "en", "yue"):
+    if value in ("zh", "ja", "en", "yue", "ko", "de", "fr", "it", "es", "pt", "ru"):
         return value
     return LANGUAGE_TO_TIFA.get(value, default)
 
 
-def guess_language(text: str) -> str:
-    """按文字猜 TIFA 语言。**只在用户选了「自动」、而 ASR 又判错时兜底**。
+_EURO_STOPWORDS: dict[str, frozenset[str]] = {
+    "en": frozenset({
+        "the", "and", "you", "that", "with", "for", "this", "have", "from", "your",
+        "but", "not", "are", "was", "all", "can", "just", "like", "when", "what",
+        "know", "don't", "i'm", "it's", "we", "my", "they", "there", "will", "would",
+    }),
+    "de": frozenset({
+        "der", "die", "das", "und", "ich", "nicht", "ein", "eine", "ist", "mit",
+        "sich", "auf", "für", "den", "dem", "des", "wir", "ihr", "sie", "du",
+        "bin", "bist", "sind", "von", "zu", "im", "am", "mein", "dein", "wie", "zeit",
+    }),
+    "fr": frozenset({
+        "le", "la", "les", "des", "une", "que", "qui", "est", "je", "tu", "il",
+        "elle", "nous", "vous", "ils", "dans", "pour", "pas", "plus", "mais",
+        "avec", "sur", "mon", "ton", "son", "mes", "tes", "ses", "aux", "tout",
+        "sans", "c'est", "j'ai", "moi", "toi",
+    }),
+    "it": frozenset({
+        "che", "non", "per", "una", "sono", "siamo", "con", "gli", "della",
+        "delle", "dei", "nel", "nella", "sul", "mio", "mia", "tuo", "tua",
+        "questo", "questa", "come", "tutto", "tutti", "più", "io", "chi", "così",
+        "quando", "sempre", "sei",
+    }),
+    "es": frozenset({
+        "el", "los", "las", "que", "por", "para", "con", "una", "uno", "del",
+        "pero", "como", "todo", "toda", "todos", "mis", "tus", "sus", "amor",
+        "eres", "soy", "estoy", "tengo", "cuando", "donde", "porque", "sin",
+        "muy", "más", "yo", "tú", "mi",
+    }),
+    "pt": frozenset({
+        "não", "que", "com", "uma", "para", "você", "mais", "por", "dos", "das",
+        "nos", "nas", "seu", "sua", "meu", "minha", "isso", "esse", "essa",
+        "tudo", "muito", "bem", "aqui", "quando", "como", "ela", "ele", "nós",
+        "vai", "vou", "pra", "tá", "no", "na",
+    }),
+}
 
-    实测 Qwen3-ASR 对一首日文歌（假名+汉字全对）报的是 `Chinese`——照它走，
-    TIFA 会拿中文 G2P 去处理假名，整段 OOV 被丢掉（一个字都出不来）。
-    假名 / 拉丁字母能靠字符集认出来；粤语不行（和普通话一样是汉字，只能靠用户选）。
+_EURO_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿŒœ]+(?:['\u2019][A-Za-zÀ-ÖØ-öø-ÿŒœ]+)?")
+
+
+def _guess_latin_language(text: str) -> str:
+    """在拉丁字母文本中区分 en / de / fr / it / es / pt（特征字符 + 高频功能词打分）。"""
+    lower = text.lower()
+    scores: dict[str, int] = {k: 0 for k in _EURO_STOPWORDS}
+    for ch in lower:
+        if ch in "äöüß":
+            scores["de"] += 3
+        elif ch in "ñ¿¡":
+            scores["es"] += 3
+        elif ch in "ãõ":
+            scores["pt"] += 3
+        elif ch == "œ":
+            scores["fr"] += 3
+        elif ch == "ç":
+            scores["fr"] += 1
+            scores["pt"] += 1
+        elif ch in "àèìòù":
+            scores["it"] += 1
+            scores["fr"] += 1
+        elif ch in "éêëîïû":
+            scores["fr"] += 1
+        elif ch in "áíóú":
+            scores["es"] += 1
+            scores["pt"] += 1
+    for tok in _EURO_TOKEN_RE.findall(lower):
+        tok_norm = tok.replace("\u2019", "'")
+        for lang, vocab in _EURO_STOPWORDS.items():
+            if tok_norm in vocab:
+                scores[lang] += 2
+    best_lang = max(scores, key=lambda k: scores[k])
+    if best_lang != "en" and scores[best_lang] >= 3 and scores[best_lang] > scores["en"]:
+        return best_lang
+    return "en"
+
+
+def guess_language(text: str) -> str:
+    """按文字猜 TIFA 语言。**只在用户选了「自动」、而 ASR 又判错或 LRC 无语种标签时用**。
+
+    - 谚文 -> `ko`；假名 -> `ja`；西里尔字母 -> `ru`（字符集 100% 独立）；
+    - 拉丁字母占多数 -> 特征字符 + 高频功能词区分 `en / de / fr / it / es / pt`；
+    - 汉字占多数 -> `zh`（粤语与普通话共用汉字，无法仅凭文本区分，需用户手动选）。
     """
     text = text or ""
     if any("\uac00" <= char <= "\ud7a3" or "\u1100" <= char <= "\u11ff"
@@ -161,10 +266,12 @@ def guess_language(text: str) -> str:
         return "ko"
     if any("\u3040" <= char <= "\u30ff" for char in text):
         return "ja"
-    latin = sum(1 for char in text if char.isascii() and char.isalpha())
+    if any("\u0400" <= char <= "\u04ff" for char in text):
+        return "ru"
+    latin = sum(1 for char in text if ("a" <= char.lower() <= "z") or ("\u00c0" <= char <= "\u024f"))
     hanzi = sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
     if latin > hanzi:
-        return "en"
+        return _guess_latin_language(text)
     return "zh"
 
 
@@ -244,8 +351,11 @@ def word_syllable_onsets(phones: Sequence[tuple[float, float, str]],
     但中文词是拼音（`ao`/`en`/`er` 和 ARPAbet 撞名），所以只能按**词面**判断，
     不能按音素判断，不然汉字会被切出假的音节边界。
     """
-    latin = any("a" <= ch.lower() <= "z" for ch in label)
-    if language != "en" and not latin:
+    word_alpha = any(
+        ("a" <= ch.lower() <= "z") or ("\u00c0" <= ch <= "\u024f") or ("\u0400" <= ch <= "\u04ff")
+        for ch in label
+    )
+    if language not in ("en", "de", "fr", "it", "es", "pt", "ru") and not word_alpha:
         return ()
     return syllable_onsets(phones, start, end)
 
@@ -625,6 +735,33 @@ class TifaAligner:
                 converter.kwargs["unidic_dir"] = str(dicdir.resolve())
         _ensure_unidic_module(dicdir)
 
+    def _apply_korean(self) -> None:
+        """韩语/欧陆语种：动态挂载纯 Python `korean-en` / `euro-ru` / `euro-{de,fr,it,es,pt}`。
+
+        - `korean-en`（仅匹配谚文）与 `euro-ru`（仅匹配西里尔）字符集独立，常驻注册无冲突；
+        - `euro-{de,fr,it,es,pt}` 共用拉丁字母，按当前 `self.language` 动态切换，避免污染英文。
+        """
+        converters = getattr(self._g2p, "converters", None)
+        if converters is None:
+            return
+        from omegaconf import OmegaConf
+
+        # 先移除可能残留的其他拉丁欧语转换器（同一 TifaAligner 实例切换语种时防串味）
+        for idx in range(len(converters) - 1, -1, -1):
+            cid = str(getattr(converters[idx], "id", "") or "")
+            if cid.startswith("euro-") and cid != "euro-ru":
+                del converters[idx]
+        existing = {str(getattr(c, "id", "") or "") for c in converters}
+        for fixed_id in ("korean-en", "euro-ru"):
+            if fixed_id not in existing:
+                converters.insert(0, OmegaConf.create({
+                    "id": fixed_id, "language": "en", "kwargs": {},
+                }))
+        if str(self.language) in EURO_LATIN_LANGUAGES:
+            converters.insert(0, OmegaConf.create({
+                "id": f"euro-{self.language}", "language": "en", "kwargs": {},
+            }))
+
     def release(self) -> None:
         self._backend = self._vocab = self._g2p = None
         self._tagger = None
@@ -651,6 +788,7 @@ class TifaAligner:
             return []
         self.load()
         self._apply_unidic()
+        self._apply_korean()
         import lightning.pytorch.callbacks as _pl_callbacks
         from inference.api import run_inference
         from inference.data import AudioTextDataset
@@ -662,7 +800,8 @@ class TifaAligner:
         owners: dict[str, int] = {}
         for index, (audio, text) in enumerate(items):
             audio = Path(audio)
-            audio.with_suffix(".txt").write_text(text, encoding="utf-8")
+            cleaned = _sanitize_tifa_text(text) or text
+            audio.with_suffix(".txt").write_text(cleaned, encoding="utf-8")
             key = f"s{index:03d}_{audio.stem}"
             filemap[key] = audio
             owners[key] = index
@@ -683,6 +822,7 @@ class TifaAligner:
                             item, timestep=timestep, skip_handling="preserve",
                             language=lang_code)
 
+        dataset_languages = ["en"] if self.language in APPROX_EN_LANGUAGES else [self.language, "en"]
         dataset = AudioTextDataset(
             filemap=filemap, g2p_config=self._g2p, g2p_root=self.model.parent,
             vocabulary=self._vocab, audio_sample_rate=self._backend.sample_rate,
@@ -690,8 +830,8 @@ class TifaAligner:
             # 只传 zh 会让 G2P 抛 G2PConversionError，而数据集把异常吞成 skip——
             # 整个切片静默出不了对齐结果（实测《爱x无限大》5 段里 3 段全灭）。
             # 模型 config 里本来就配了 en 转换器，只是被语言过滤挡住了；
-            # 拉丁词由它认领，汉字照走拼音，纯中文不受影响。
-            language=[self.language, "en"],
+            # 拉丁词由它认领，汉字照走拼音，纯中文不受影响；韩语通过 korean-en 映射至 en/。
+            language=dataset_languages,
             # 默认的 "discard" 会因为**一个**没见过的音素丢掉整段
             # （实测粤语《富士山下》「调」的 eu 就让整个 50s 窗口归零）。
             # 丢掉那条发音路径就行，其余照常对齐。

@@ -17,48 +17,41 @@ import {
 } from '../src/params'
 
 describe('参数行', () => {
-  it('工程设过就用工程的值，没设过用服务端的默认值', () => {
-    const rows = paramRows(FALLBACK_PARAMS.transcribe, { dtype: 'fp32' })
-    expect(rows.map((row) => row.key)).toEqual(['dtype', 'device', 'range', 'quantize'])
-    expect(rows[0]!.value).toBe('fp32')          // 工程选过 FP32 精确
-    expect(rows[1]!.value).toBe('auto')          // 没选过 -> 默认
-    expect(rows[2]!.value).toBe('full')
-    expect(rows[3]!.value).toBe('grid')
+  it('扒谱只展示「范围」，精度/设备/量化由后端自动决策不展示', () => {
+    const rows = paramRows(FALLBACK_PARAMS.transcribe, { range: '30' })
+    expect(rows.map((row) => row.key)).toEqual(['range'])
+    expect(rows[0]!.label).toBe('范围')
+    expect(rows[0]!.value).toBe('30')
+    expect(paramRows(FALLBACK_PARAMS.transcribe, undefined)[0]!.value).toBe('full')
   })
 
   it('没有 env（/api/env 没回来）时组件用 FALLBACK_PARAMS，函数本身不炸', () => {
-    // 组件里是 `env?.params ?? FALLBACK_PARAMS`；函数拿到 undefined 就当"没有这一组"
     expect(paramRows(undefined, undefined)).toEqual([])
-    expect(paramRows(FALLBACK_PARAMS.transcribe, undefined).length).toBe(4)
+    expect(paramRows(FALLBACK_PARAMS.transcribe, undefined).length).toBe(1)
   })
 
-  it('「语言」是下拉框、「歌词LRC」是文本框，其余是标签按钮', () => {
+  it('歌词识别只展示「段落」「语言」；模型/音源自动决策不展示', () => {
     const lyrics = paramRows(FALLBACK_PARAMS.lyrics, undefined)
+    expect(lyrics.map((row) => row.label)).toEqual(['段落', '语言'])
     const language = lyrics.find((row) => row.key === 'language')!
     expect(language.widget).toBe('select')
-    expect(language.options.map((item) => item.label)).toEqual(
-      ['自动', '中文', '英语', '日语', '粤语', '韩语'],
-    )
-    // 原型只有 4 个语言，这里是下拉框全量——这就是"本项目多的那一处"
-    expect(language.options.length).toBeGreaterThan(4)
-    // 歌词源是 LRC/TXT 的输入（拖文件或粘贴），不是几个固定取值 -> 文本框
-    const lrc = lyrics.find((row) => row.key === 'lyrics_lrc')!
-    expect(lrc.widget).toBe('text')
-    for (const row of lyrics.filter((item) => !['language', 'lyrics_lrc'].includes(item.key))) {
-      expect(row.widget).toBe('buttons')
-    }
+    expect(language.options.map((item) => item.label)).toEqual([
+      '自动', '中文', '英语', '日语', '粤语', '韩语',
+      '西班牙语', '德语', '意大利语', '法语', '葡萄牙语', '俄语',
+    ])
+    expect(language.inline).toBeUndefined()
   })
 
-  it('扒谱的「量化」是原型没有的那一项；音高修正不做成选项', () => {
-    const rows = paramRows(FALLBACK_PARAMS.transcribe, undefined)
-    const quantize = rows.find((row) => row.key === 'quantize')!
-    expect(quantize.label).toBe('量化')
-    expect(quantize.options.map((item) => item.value)).toEqual(['grid', 'off'])
-    // 网格 = 一拍的 1/96（直线支 × 三连音支），命名跟 Synthesizer V 的 SNAP 菜单一致
-    expect(quantize.options.map((item) => item.label))
-      .toEqual(['128 分三连音网格', '不量化'])
-    // 音高一律降一个八度（虚拟歌姬不会按原调调音），面板上不该有这一行
-    expect(rows.some((row) => row.key === 'pitch')).toBe(false)
+  it('语言选韩语时，TIFA（默认）/ Qwen（可选）内联跟在语言下拉框后，不单独分行', () => {
+    const lyrics = paramRows(FALLBACK_PARAMS.lyrics, { language: 'Korean' })
+    expect(lyrics.map((row) => row.key)).toEqual(['skip_instrumental', 'language'])
+    const language = lyrics.find((row) => row.key === 'language')!
+    expect(language.inline?.key).toBe('ko_aligner')
+    expect(language.inline?.value).toBe('tifa')
+    expect(language.inline?.options.map((item) => item.label)).toEqual(['TIFA（默认）', 'Qwen（可选）'])
+
+    const withQwen = paramRows(FALLBACK_PARAMS.lyrics, { language: 'Korean', ko_aligner: 'qwen' })
+    expect(withQwen.find((row) => row.key === 'language')!.inline?.value).toBe('qwen')
   })
 
   it('歌词的「段落」默认只跑唱段（跳过前奏/间奏/尾奏），每个取值都带说明', () => {
@@ -72,14 +65,6 @@ describe('参数行', () => {
     // 工程设过就跟着工程走
     expect(paramRows(FALLBACK_PARAMS.lyrics, { skip_instrumental: 'all' })
       .find((item) => item.key === 'skip_instrumental')!.value).toBe('all')
-  })
-
-  it('三行的顺序与原型一致（精度 / 设备 / 范围），量化在最后', () => {
-    expect(paramRows(FALLBACK_PARAMS.transcribe, undefined).map((row) => row.label))
-      .toEqual(['精度', '设备', '范围', '量化'])
-    // 歌词那几行在「语言」之后多了「歌词LRC」（官方词对齐的入口）
-    expect(paramRows(FALLBACK_PARAMS.lyrics, undefined).map((row) => row.label))
-      .toEqual(['模型', '音源', '段落', '语言', '歌词LRC'])
   })
 
   it('值 -> 显示名', () => {

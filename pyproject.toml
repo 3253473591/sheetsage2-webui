@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sheetsage2-webui"
-version = "2.0.3"
+version = "2.1.0"
 description = "SheetSage2 推理集成（调研阶段：稳定调用 + 结果验证）"
 requires-python = ">=3.10"
 dependencies = [
@@ -23,9 +23,12 @@ dependencies = [
     "soundfile",
     # --- TIFA 对齐后端（默认）的运行时依赖 -------------------------------------
     # 模型只有 40M，重的是上游宿主那一套（lightning/omegaconf/…）；
-    # `g2pflow[lstm]` 再多带一个 onnxruntime，英文 G2P 用它的 LSTM 资产。
-    # 这些在清华源上都有（setup.bat 走的就是它），所以不占代码包体积。
+    # `g2pflow[lstm]` 再多带一个 onnxruntime，英文 G2P 用它的 LSTM 资产；
+    # `fugashi` + `unidic-lite`（~47MB）走清华源在线装，替代 1GB 本地 models/unidic，
+    # 让日语默认也能走 40M TIFA 声学逐拍对齐，不占分发压缩包体积。
     "g2pflow[lstm]>=0.3,<0.4",
+    "fugashi>=1.3",
+    "unidic-lite>=1.0.8",
     "lightning>=2.0",
     "omegaconf",
     "einops>=0.7",
