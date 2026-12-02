@@ -50,8 +50,8 @@ SVP_VERSION = "1.9"
 #: 3 = 速度：恒速曲只写一条，变速曲折叠相同的相邻点（之前同样逐小节抄）。
 #: 4 = 音符换算改成"起点/终点各自换算 + 同轨不叠音"（之前分开 round 会叠 1 tick）。
 EXPORT_REVISION = 6
-#: 折叠速度点时，"两个 BPM 算同一个速度"的相对容差（0.5%，比网格抖动略大）。
-TEMPO_MERGE_TOLERANCE = 0.005
+#: 折叠速度点时，"两个 BPM 算同一个速度"的相对容差（1%，压过网格抖动且安全低于《巴拉莱卡》2.5% 真实变速）。
+TEMPO_MERGE_TOLERANCE = 0.01
 #: 导出速度模式：auto（默认，恒速1条/变速逐小节折叠）、segmented（按段落合并）、constant（锁定单一恒速）。
 TEMPO_MODES: tuple[str, ...] = ("auto", "segmented", "constant")
 #: 手动恒速允许的合法 BPM 范围（防手滑输 960 或 0）。

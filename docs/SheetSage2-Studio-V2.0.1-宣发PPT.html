@@ -1,0 +1,1299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SheetSage2 Studio V2.0.1 — B站宣发演示文稿</title>
+<style>
+  :root {
+    --bg: #0a0d13;
+    --bg-card: #141a27;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #f5f7fc;
+    --text-dim: #9aa8bf;
+    --text-muted: #69778f;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.15);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.14);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.14);
+    --rose: #fb7185;
+    --rose-soft: rgba(251, 113, 133, 0.14);
+    --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #05070b;
+    color: var(--text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  #stage-wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 40%, #101726 0%, #05070b 75%);
+  }
+
+  #deck {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    background: var(--bg);
+    overflow: hidden;
+    box-shadow: 0 30px 100px rgba(0, 0, 0, 0.78);
+    transform-origin: center center;
+  }
+
+  #deck::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(to right, rgba(255,255,255,0.022) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.022) 1px, transparent 1px);
+    background-size: 64px 48px;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .slide {
+    position: absolute;
+    inset: 0;
+    padding: 72px 96px 84px;
+    display: flex;
+    flex-direction: column;
+    opacity: 0;
+    transform: translateX(48px);
+    pointer-events: none;
+    transition: opacity 0.36s cubic-bezier(.22,1,.36,1), transform 0.36s cubic-bezier(.22,1,.36,1);
+    z-index: 1;
+  }
+  .slide.active { opacity: 1; transform: translateX(0); pointer-events: auto; z-index: 2; }
+  .slide.prev   { opacity: 0; transform: translateX(-48px); }
+
+  .slide-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-bottom: 34px;
+    padding-bottom: 20px;
+    border-bottom: 1px solid var(--border);
+  }
+  .slide-kicker {
+    font-family: var(--font-mono);
+    font-size: 19px;
+    letter-spacing: 2.5px;
+    color: var(--accent);
+    margin-bottom: 10px;
+    font-weight: 700;
+  }
+  .slide-title {
+    font-size: 52px;
+    font-weight: 900;
+    letter-spacing: -0.6px;
+    line-height: 1.15;
+  }
+  .slide-num {
+    font-family: var(--font-mono);
+    font-size: 22px;
+    color: var(--text-muted);
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border);
+    padding: 8px 20px;
+    border-radius: 999px;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 8px 20px;
+    border-radius: 999px;
+    font-size: 20px;
+    font-weight: 700;
+    border: 1px solid var(--border-strong);
+    background: rgba(255,255,255,0.05);
+  }
+  .pill.accent { background: var(--accent-soft); border-color: rgba(56,189,248,0.42); color: #7dd3fc; }
+  .pill.amber  { background: var(--amber-soft);  border-color: rgba(245,158,11,0.42); color: #fcd34d; }
+  .pill.green  { background: var(--green-soft);  border-color: rgba(52,211,153,0.42); color: #6ee7b7; }
+  .pill.purple { background: var(--purple-soft); border-color: rgba(167,139,250,0.42); color: #c4b5fd; }
+  .pill.rose   { background: var(--rose-soft);   border-color: rgba(251,113,133,0.42); color: #fda4af; }
+
+  .mono { font-family: var(--font-mono); }
+
+  .card {
+    background: linear-gradient(180deg, rgba(255,255,255,0.04) 0%, rgba(255,255,255,0.014) 100%), var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    padding: 30px 32px;
+  }
+
+  /* Gradient Hero Number Utility */
+  .num-blue   { background: linear-gradient(135deg, #ffffff 0%, #38bdf8 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .num-green  { background: linear-gradient(135deg, #ffffff 0%, #34d399 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .num-amber  { background: linear-gradient(135deg, #ffffff 0%, #f59e0b 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .num-purple { background: linear-gradient(135deg, #ffffff 0%, #a78bfa 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .num-rose   { background: linear-gradient(135deg, #ffffff 0%, #fb7185 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+
+  /* ==================== SLIDE 1: COVER ==================== */
+  .cover {
+    justify-content: center;
+    padding: 86px 112px;
+    background:
+      radial-gradient(950px 540px at 84% 22%, rgba(56,189,248,0.18), transparent 65%),
+      radial-gradient(720px 480px at 14% 85%, rgba(245,158,11,0.13), transparent 65%);
+  }
+  .cover-tag {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 22px;
+    font-weight: 700;
+    color: #7dd3fc;
+    background: rgba(56,189,248,0.12);
+    border: 1px solid rgba(56,189,248,0.38);
+    padding: 10px 24px;
+    border-radius: 999px;
+    width: fit-content;
+    margin-bottom: 30px;
+  }
+  .cover h1 {
+    font-size: 102px;
+    font-weight: 900;
+    line-height: 1.05;
+    letter-spacing: -2px;
+    margin-bottom: 24px;
+    background: linear-gradient(95deg, #ffffff 10%, #bae6fd 58%, #fde68a 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .cover-lead {
+    font-size: 38px;
+    line-height: 1.48;
+    color: #dce6f5;
+    max-width: 1200px;
+    margin-bottom: 44px;
+    font-weight: 500;
+  }
+  .cover-lead strong { color: #ffffff; font-weight: 900; }
+
+  .hero-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 22px;
+    max-width: 1380px;
+    margin-bottom: 48px;
+  }
+  .kpi-box {
+    background: rgba(255,255,255,0.035);
+    border: 1px solid var(--border-strong);
+    border-radius: 20px;
+    padding: 22px 26px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 64px;
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: -2px;
+    margin-bottom: 10px;
+  }
+  .kpi-unit {
+    font-size: 28px;
+    font-weight: 800;
+    margin-left: 4px;
+  }
+  .kpi-lbl {
+    font-size: 20px;
+    color: var(--text-dim);
+    font-weight: 600;
+  }
+
+  .cover-footer {
+    padding-top: 26px;
+    border-top: 1px solid var(--border);
+    font-size: 24px;
+    color: var(--text-dim);
+  }
+  .roll-deco {
+    position: absolute;
+    right: 84px;
+    top: 130px;
+    width: 440px;
+    height: 410px;
+    pointer-events: none;
+  }
+  .roll-note {
+    position: absolute;
+    height: 38px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    font-size: 19px;
+    font-weight: 800;
+    color: #08101a;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.38);
+  }
+
+  /* ==================== SLIDE 2: V1 vs V2 ==================== */
+  .impact-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 24px;
+    margin-bottom: 26px;
+  }
+  .impact-card {
+    background: linear-gradient(135deg, rgba(56,189,248,0.10), rgba(20,26,39,0.95));
+    border: 1px solid rgba(56,189,248,0.28);
+    border-radius: 20px;
+    padding: 22px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .impact-num {
+    font-family: var(--font-mono);
+    font-size: 62px;
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: -2px;
+  }
+  .impact-meta {
+    text-align: right;
+  }
+  .impact-meta strong {
+    display: block;
+    font-size: 24px;
+    color: #ffffff;
+    margin-bottom: 4px;
+  }
+  .impact-meta span {
+    font-size: 18px;
+    color: var(--text-dim);
+  }
+
+  .compare-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0 14px;
+    font-size: 24px;
+  }
+  .compare-table th {
+    text-align: left;
+    padding: 8px 26px;
+    font-size: 21px;
+    color: var(--text-dim);
+  }
+  .compare-table td {
+    padding: 21px 26px;
+    background: var(--bg-card);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    line-height: 1.45;
+  }
+  .compare-table td:first-child {
+    border-left: 1px solid var(--border);
+    border-radius: 18px 0 0 18px;
+    font-weight: 800;
+    color: #bae6fd;
+    width: 220px;
+  }
+  .compare-table td:nth-child(2) {
+    color: var(--text-dim);
+    width: 38%;
+  }
+  .compare-table td:last-child {
+    border-right: 1px solid rgba(52,211,153,0.34);
+    border-radius: 0 18px 18px 0;
+    background: linear-gradient(90deg, rgba(52,211,153,0.07), rgba(56,189,248,0.08)), var(--bg-card);
+    color: #ffffff;
+    font-weight: 700;
+  }
+
+  /* ==================== SLIDE 3: 4 BATS ==================== */
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 28px;
+    flex: 1;
+  }
+  .bat-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+    overflow: hidden;
+  }
+  .bat-card::after {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 6px;
+  }
+  .bat-card.c-blue::after  { background: linear-gradient(90deg, #38bdf8, #818cf8); }
+  .bat-card.c-green::after { background: linear-gradient(90deg, #34d399, #2dd4bf); }
+  .bat-card.c-amber::after { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .bat-card.c-rose::after  { background: linear-gradient(90deg, #fb7185, #f472b6); }
+
+  .bat-wm {
+    position: absolute;
+    right: 26px;
+    bottom: -14px;
+    font-family: var(--font-mono);
+    font-size: 132px;
+    font-weight: 900;
+    line-height: 1;
+    opacity: 0.065;
+    pointer-events: none;
+  }
+
+  .bat-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+  }
+  .bat-name {
+    font-family: var(--font-mono);
+    font-size: 38px;
+    font-weight: 900;
+    color: #ffffff;
+  }
+  .bat-desc {
+    font-size: 25px;
+    color: #e4ecf9;
+    line-height: 1.5;
+    margin-bottom: 16px;
+    font-weight: 600;
+  }
+  .bat-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-size: 22px;
+    color: var(--text-dim);
+  }
+  .bat-list li::before { content: "▸ "; color: var(--accent); font-weight: 800; }
+  .bat-list strong { color: #ffffff; font-size: 24px; }
+
+  .tip-bar {
+    margin-top: 22px;
+    padding: 18px 28px;
+    border-radius: 16px;
+    background: rgba(245,158,11,0.10);
+    border: 1px solid rgba(245,158,11,0.34);
+    font-size: 22px;
+    color: #fde68a;
+  }
+
+  /* ==================== SLIDE 4: 5 LANGUAGES ==================== */
+  .lang-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 20px;
+    flex: 1;
+  }
+  .lang-card {
+    display: flex;
+    flex-direction: column;
+    padding: 26px 22px;
+  }
+  .lang-name {
+    font-size: 32px;
+    font-weight: 900;
+    margin-bottom: 10px;
+  }
+  .metric-big {
+    font-family: var(--font-mono);
+    font-size: 68px;
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: -2.5px;
+    margin: 8px 0 10px;
+  }
+  .metric-big .pct { font-size: 34px; letter-spacing: 0; }
+  .metric-label {
+    font-size: 19px;
+    color: var(--text-dim);
+    margin-bottom: 16px;
+    font-weight: 600;
+  }
+  .bar-track {
+    width: 100%;
+    height: 11px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
+    overflow: hidden;
+    margin-bottom: 20px;
+  }
+  .bar-fill { height: 100%; border-radius: 999px; }
+
+  .lang-stat-pill {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 800;
+    padding: 6px 14px;
+    border-radius: 10px;
+    margin-bottom: 16px;
+    width: fit-content;
+  }
+
+  .lang-points {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: 20px;
+    line-height: 1.48;
+    color: #d6e0f0;
+  }
+  .lang-points li strong { color: #ffffff; }
+
+  .rule-strip {
+    margin-top: 22px;
+    padding: 20px 30px;
+    border-radius: 16px;
+    background: rgba(56,189,248,0.11);
+    border: 1px solid rgba(56,189,248,0.34);
+    font-size: 22px;
+    color: #e0f2fe;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* ==================== SLIDE 5: 4G / CPU / ROBUSTNESS ==================== */
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 32px;
+    flex: 1;
+  }
+  .col-card {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .col-title {
+    font-size: 32px;
+    font-weight: 900;
+    margin-bottom: 4px;
+  }
+  .feat-item {
+    background: rgba(255,255,255,0.032);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 20px 24px;
+    display: flex;
+    align-items: center;
+    gap: 22px;
+  }
+  .feat-num {
+    font-family: var(--font-mono);
+    font-size: 52px;
+    font-weight: 900;
+    line-height: 1;
+    min-width: 124px;
+    text-align: center;
+    letter-spacing: -1.5px;
+  }
+  .feat-body h3 {
+    font-size: 25px;
+    font-weight: 800;
+    margin-bottom: 6px;
+  }
+  .feat-body p {
+    font-size: 20px;
+    color: var(--text-dim);
+    line-height: 1.5;
+  }
+
+  /* ==================== SLIDE 6: VS VOCAL2MIDI ==================== */
+  .vs-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0 14px;
+    font-size: 24px;
+  }
+  .vs-table th {
+    text-align: left;
+    padding: 10px 26px;
+    font-size: 24px;
+    color: var(--text-dim);
+  }
+  .vs-table td {
+    padding: 22px 26px;
+    background: var(--bg-card);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    line-height: 1.45;
+  }
+  .vs-table td:first-child {
+    border-left: 1px solid var(--border);
+    border-radius: 16px 0 0 16px;
+    width: 220px;
+    font-weight: 800;
+    color: #fcd34d;
+  }
+  .vs-table td:nth-child(2) {
+    width: 40%;
+    background: linear-gradient(90deg, rgba(56,189,248,0.09), rgba(56,189,248,0.02)), var(--bg-card);
+    color: #ffffff;
+    font-weight: 700;
+  }
+  .vs-table td:last-child {
+    border-right: 1px solid var(--border);
+    border-radius: 0 16px 16px 0;
+    color: #d0daea;
+  }
+
+  /* ==================== SLIDE 7: LIVE DEMO ==================== */
+  .demo-steps {
+    display: grid;
+    grid-template-columns: 1.35fr 0.95fr;
+    gap: 32px;
+    flex: 1;
+  }
+  .step-box { display: flex; flex-direction: column; }
+  .step-hero {
+    font-family: var(--font-mono);
+    font-size: 74px;
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: -2px;
+    margin-bottom: 14px;
+  }
+  .step-box h3 { font-size: 34px; font-weight: 900; margin-bottom: 14px; }
+  .step-box p  { font-size: 22px; color: var(--text-dim); line-height: 1.55; }
+  .song-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 18px;
+  }
+  .song-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 20px;
+    border-radius: 14px;
+    background: rgba(255,255,255,0.045);
+    border: 1px solid var(--border);
+    font-size: 21px;
+    font-weight: 600;
+  }
+  .song-badge {
+    font-size: 17px;
+    font-weight: 800;
+    padding: 4px 14px;
+    border-radius: 999px;
+  }
+
+  /* ==================== SLIDE 8: OUTRO ==================== */
+  .outro {
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+    background:
+      radial-gradient(920px 540px at 50% 35%, rgba(56,189,248,0.17), transparent 65%),
+      radial-gradient(680px 440px at 50% 80%, rgba(245,158,11,0.12), transparent 65%);
+  }
+  .outro h1 { font-size: 78px; font-weight: 900; margin-bottom: 20px; }
+  .repo-box {
+    font-family: var(--font-mono);
+    font-size: 32px;
+    color: #7dd3fc;
+    background: rgba(56,189,248,0.12);
+    border: 1px solid rgba(56,189,248,0.42);
+    padding: 20px 42px;
+    border-radius: 18px;
+    margin: 24px 0 46px;
+  }
+  .contrib-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 22px;
+    width: 100%;
+    max-width: 1480px;
+    margin-bottom: 42px;
+  }
+  .contrib-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 26px 20px;
+  }
+  .contrib-card .mono { font-size: 26px; font-weight: 800; color: #fcd34d; margin-bottom: 10px; }
+  .contrib-card p     { font-size: 20px; color: var(--text-dim); }
+
+  /* ==================== HUD & PROGRESS ==================== */
+  #hud {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(15, 20, 30, 0.85);
+    border: 1px solid rgba(255,255,255,0.14);
+    backdrop-filter: blur(10px);
+    z-index: 100;
+    font-size: 14px;
+    color: var(--text-dim);
+    transition: opacity 0.25s;
+  }
+  #hud.hidden { opacity: 0; pointer-events: none; }
+  #hud button {
+    background: rgba(255,255,255,0.08);
+    color: var(--text);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 999px;
+    padding: 5px 13px;
+    font-size: 13px;
+    cursor: pointer;
+    font-family: var(--font-sans);
+  }
+  #hud button:hover { background: rgba(56,189,248,0.22); border-color: rgba(56,189,248,0.5); }
+
+  #progress {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 5px;
+    background: rgba(255,255,255,0.06);
+    z-index: 20;
+  }
+  #progress-bar {
+    height: 100%;
+    width: 12.5%;
+    background: linear-gradient(90deg, #38bdf8, #34d399, #f59e0b);
+    transition: width 0.35s ease;
+  }
+
+  #overview {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 7, 11, 0.94);
+    z-index: 200;
+    display: none;
+    padding: 40px 60px;
+    overflow-y: auto;
+  }
+  #overview.open { display: block; }
+  #overview h2 { font-size: 24px; margin-bottom: 24px; color: #bae6fd; }
+  .ov-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; }
+  .ov-item {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    cursor: pointer;
+    transition: border-color 0.2s, transform 0.2s;
+  }
+  .ov-item:hover, .ov-item.current { border-color: var(--accent); transform: translateY(-2px); }
+  .ov-item .ov-idx   { font-family: var(--font-mono); color: var(--accent); font-size: 14px; margin-bottom: 8px; }
+  .ov-item .ov-title { font-size: 18px; font-weight: 700; line-height: 1.4; }
+</style>
+</head>
+<body>
+
+<div id="stage-wrap">
+  <div id="deck">
+
+    <!-- ==================== SLIDE 1: COVER ==================== -->
+    <section class="slide cover active" data-title="封面 · SheetSage2 Studio V2.0.1">
+      <div class="cover-tag">V2.0.1 · 免费开源 · 本地离线运行</div>
+      <h1>SheetSage2 Studio V2</h1>
+      <p class="cover-lead">
+        拖进一首歌或整个文件夹，<strong>全自动扒谱 + 多语种挂字</strong>，<br/>
+        一键直出丢进 <strong>Synthesizer V</strong> 就能唱的 <span class="mono">.svp</span> 工程。
+      </p>
+
+      <div class="hero-kpis">
+        <div class="kpi-box">
+          <div class="kpi-val num-blue">88.5<span class="kpi-unit">MB</span></div>
+          <div class="kpi-lbl">解压即用安装包</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-val num-green">100<span class="kpi-unit">首</span></div>
+          <div class="kpi-lbl">整夹批量挂机上限</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-val num-amber">4<span class="kpi-unit">语种</span></div>
+          <div class="kpi-lbl">中 / 粤 / 英 / 韩精修</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-val num-purple">94.4<span class="kpi-unit">%</span></div>
+          <div class="kpi-lbl">中文挂字精准率</div>
+        </div>
+      </div>
+
+      <div class="cover-footer">
+        开源地址：<span class="mono" style="color:#7dd3fc">https://github.com/3253473591/sheetsage2-webui</span>
+      </div>
+
+      <div class="roll-deco" aria-hidden="true">
+        <div class="roll-note" style="top:20px; left:20px; width:94px; background:#38bdf8;">晚</div>
+        <div class="roll-note" style="top:66px; left:120px; width:86px; background:#38bdf8;">风</div>
+        <div class="roll-note" style="top:112px; left:212px; width:112px; background:#34d399;">停</div>
+        <div class="roll-note" style="top:66px; left:330px; width:94px; background:#34d399;">-</div>
+        <div class="roll-note" style="top:186px; left:36px; width:132px; background:#f59e0b;">baby</div>
+        <div class="roll-note" style="top:232px; left:174px; width:76px; background:#fcd34d;">+</div>
+        <div class="roll-note" style="top:232px; left:256px; width:146px; background:#a78bfa;">day</div>
+        <div class="roll-note" style="top:312px; left:64px; width:104px; background:#38bdf8;">梦</div>
+        <div class="roll-note" style="top:358px; left:174px; width:104px; background:#38bdf8;">想</div>
+        <div class="roll-note" style="top:358px; left:284px; width:130px; background:#34d399;">-</div>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 2: V1 vs V2 ==================== -->
+    <section class="slide" data-title="V1 → V2 对比升级">
+      <div class="slide-head">
+        <div>
+          <div class="slide-kicker">01 · V1 vs V2</div>
+          <div class="slide-title">为什么升级 V2：少折腾，直接拿能唱的 SVP</div>
+        </div>
+        <div class="slide-num">02 / 08</div>
+      </div>
+
+      <div class="impact-row">
+        <div class="impact-card">
+          <div class="impact-num num-blue">68×</div>
+          <div class="impact-meta">
+            <strong>安装包大幅瘦身</strong>
+            <span>6 GB 全量包 → 88.5 MB</span>
+          </div>
+        </div>
+        <div class="impact-card" style="border-color:rgba(52,211,153,0.32)">
+          <div class="impact-num num-green">100×</div>
+          <div class="impact-meta">
+            <strong>从单首到整夹挂机</strong>
+            <span>1 首手填 → 100 首全自动</span>
+          </div>
+        </div>
+        <div class="impact-card" style="border-color:rgba(245,158,11,0.32)">
+          <div class="impact-num num-amber">1 步</div>
+          <div class="impact-meta">
+            <strong>向最终 SVP 靠拢</strong>
+            <span>不再贪大求全，导出即能唱</span>
+          </div>
+        </div>
+      </div>
+
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th>变化</th>
+            <th>V1（旧版）</th>
+            <th>V2.0.1（新版）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>批量效率</td>
+            <td>一首一首拖音频，跑完还要在网页里手填歌词</td>
+            <td>直接拖整个文件夹挂机跑 100 首，自动配歌词，一键打包全导出</td>
+          </tr>
+          <tr>
+            <td>挂字效果</td>
+            <td>简单套模板，英文和长歌容易错位，日韩基本没法用</td>
+            <td>中 / 粤 / 英 / 韩四语种精修，混唱与延音大幅贴近人工谱</td>
+          </tr>
+          <tr>
+            <td>谱面干净度</td>
+            <td>偶尔突然跳高一个八度，没字的地方满屏「啦啦啦」</td>
+            <td>自动修正八度跳变，自动衔接延音 <span class="mono">-</span>，丢进 SynthV 就能直接听</td>
+          </tr>
+          <tr>
+            <td>安装与离线</td>
+            <td>全量包 6 GB / 轻量包 330 MB，还要自己折腾国外网</td>
+            <td>压缩包仅 <strong>88.5 MB</strong>，国内源一键补模型，装完拔网线也能跑</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ==================== SLIDE 3: 4 BATS ==================== -->
+    <section class="slide" data-title="4 个 .bat 一眼看懂">
+      <div class="slide-head">
+        <div>
+          <div class="slide-kicker">02 · ZERO SETUP</div>
+          <div class="slide-title">解压只有 4 个入口，小白一眼就会用</div>
+        </div>
+        <div class="slide-num">03 / 08</div>
+      </div>
+
+      <div class="grid-4">
+        <div class="card bat-card c-blue">
+          <div class="bat-wm">00</div>
+          <div>
+            <div class="bat-top">
+              <div class="bat-name">00_start.bat</div>
+              <span class="pill accent">平时只点它</span>
+            </div>
+            <div class="bat-desc">双击直接打开网页，<strong>0 后台偷跑下载</strong>。</div>
+            <ul class="bat-list">
+              <li>可选「默认模式」或「<strong>4G</strong> 轻薄本模式」</li>
+              <li>自动避开端口冲突，防止不小心双开卡死</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card bat-card c-green">
+          <div class="bat-wm">01</div>
+          <div>
+            <div class="bat-top">
+              <div class="bat-name">01_install.bat</div>
+              <span class="pill green">首次安装点它</span>
+            </div>
+            <div class="bat-desc">解压后只跑 <strong>1 次</strong>，不用自己装 Python。</div>
+            <ul class="bat-list">
+              <li>国内源自动装好环境 + 引导选装模型（<strong>4.3 GB</strong> 起）</li>
+              <li>网断了重开接着下，绝不从头重来</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card bat-card c-amber">
+          <div class="bat-wm">02</div>
+          <div>
+            <div class="bat-top">
+              <div class="bat-name">02_models.bat</div>
+              <span class="pill amber">按需补模型</span>
+            </div>
+            <div class="bat-desc">以后想唱日韩歌、或追求更高识词精度再点。</div>
+            <ul class="bat-list">
+              <li>只补模型文件，完全不动现有环境</li>
+              <li>选 <strong>2</strong> 补日韩（<strong>+1.7 GB</strong>）、选 <strong>3</strong> 升高精度（<strong>+4.5 GB</strong>）</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card bat-card c-rose">
+          <div class="bat-wm">03</div>
+          <div>
+            <div class="bat-top">
+              <div class="bat-name">03_AMD_ROCm.bat</div>
+              <span class="pill rose">A 卡尝鲜专用</span>
+            </div>
+            <div class="bat-desc">N 卡用户直接无视！专为新 A 卡准备的实验通道。</div>
+            <ul class="bat-list">
+              <li>独立环境互不干扰，不想要直接删掉即还原</li>
+              <li>面向 Win11 + <strong>RX 9000 / 部分 7000</strong> 系显卡</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="tip-bar">
+        <strong>贴心防坑：</strong>如果解压后双击弹窗报错 <span class="mono">0xc0000142</span>（系统拦截了网络下载文件），双击附带的 <span class="mono">unblock_files.bat</span> 一键解除即可。
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 4: LANGUAGES ==================== -->
+    <section class="slide" data-title="四语种挂字效果与日语建议">
+      <div class="slide-head">
+        <div>
+          <div class="slide-kicker">03 · LANGUAGES</div>
+          <div class="slide-title">中 / 粤 / 英 / 韩挂字效果，以及日语实话实说</div>
+        </div>
+        <div class="slide-num">04 / 08</div>
+      </div>
+
+      <div class="lang-grid">
+        <div class="card lang-card">
+          <div class="lang-name" style="color:#7dd3fc">中文</div>
+          <div class="metric-big num-blue">94.4<span class="pct">%</span></div>
+          <div class="metric-label">挂字精准率</div>
+          <div class="bar-track"><div class="bar-fill" style="width:94.4%; background:#38bdf8;"></div></div>
+          <div class="lang-stat-pill" style="background:var(--accent-soft);color:#7dd3fc">吞字 -60.5%</div>
+          <ul class="lang-points">
+            <li>快歌、说唱连字自动切分不吞字</li>
+            <li>转音自动标 <span class="mono">-</span>，听感贴近手修</li>
+          </ul>
+        </div>
+
+        <div class="card lang-card">
+          <div class="lang-name" style="color:#6ee7b7">粤语</div>
+          <div class="metric-big num-green">91.7<span class="pct">%</span></div>
+          <div class="metric-label">挂字精准率</div>
+          <div class="bar-track"><div class="bar-fill" style="width:91.7%; background:#34d399;"></div></div>
+          <div class="lang-stat-pill" style="background:var(--green-soft);color:#6ee7b7">综合 93.3%</div>
+          <ul class="lang-points">
+            <li>直接挂粤语原词，不再大段丢字</li>
+            <li>快节奏连字同样自动拆开不吞字</li>
+          </ul>
+        </div>
+
+        <div class="card lang-card">
+          <div class="lang-name" style="color:#fcd34d">英语</div>
+          <div class="metric-big num-amber">88.5<span class="pct">%</span></div>
+          <div class="metric-label">挂字精准率</div>
+          <div class="bar-track"><div class="bar-fill" style="width:88.5%; background:#f59e0b;"></div></div>
+          <div class="lang-stat-pill" style="background:var(--amber-soft);color:#fcd34d">难曲 53%→71%</div>
+          <ul class="lang-points">
+            <li>长词自动分音节，<strong>精准区分 <span class="mono">-</span> 与 <span class="mono">+</span></strong></li>
+            <li>中英混唱自动识别，不再糊成一团</li>
+          </ul>
+        </div>
+
+        <div class="card lang-card">
+          <div class="lang-name" style="color:#fda4af">韩语</div>
+          <div class="metric-big num-rose">75.3<span class="pct">%</span></div>
+          <div class="metric-label">挂字精准率（±1 音内 89%）</div>
+          <div class="bar-track"><div class="bar-fill" style="width:75.3%; background:#fb7185;"></div></div>
+          <div class="lang-stat-pill" style="background:var(--rose-soft);color:#fda4af">混唱最高 83%</div>
+          <ul class="lang-points">
+            <li>韩英混唱自动分流，<strong>英文段准度飙至 93%</strong></li>
+            <li>老歌词防乱码，韩文长词自动拆音节</li>
+          </ul>
+        </div>
+
+        <div class="card lang-card" style="border-color: rgba(167,139,250,0.35); background: linear-gradient(180deg, rgba(167,139,250,0.08), rgba(20,26,39,0.96));">
+          <div class="lang-name" style="color:#c4b5fd">日语（实话）</div>
+          <div class="metric-big num-purple" style="font-size:44px; padding:10px 0 6px;">不推荐</div>
+          <div class="metric-label">有日语需求直接选 Vocal2Midi</div>
+          <div class="bar-track"><div class="bar-fill" style="width:35%; background:#a78bfa;"></div></div>
+          <div class="lang-stat-pill" style="background:var(--purple-soft);color:#c4b5fd">直出罗马音更好</div>
+          <ul class="lang-points">
+            <li>本作日语未做专门调优，实战体验一般</li>
+            <li><strong>Vocal2Midi</strong> 可直出罗马音，日语效果明显更好</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="rule-strip">
+        <div><strong>全自动配词：</strong>文件夹里有同名 <span class="mono">.lrc</span> / <span class="mono">.txt</span> 自动带上（都有优先 LRC，都没有自动听歌识词）</div>
+        <div><strong>纯文本 TXT 也好用：</strong>没有时间戳也能精准对齐</div>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 5: 4G / CPU / ROBUSTNESS ==================== -->
+    <section class="slide" data-title="轻薄本适配、CPU 兜底与挂机防崩">
+      <div class="slide-head">
+        <div>
+          <div class="slide-kicker">04 · HARDWARE &amp; STABILITY</div>
+          <div class="slide-title">轻薄本也能试，整晚挂机不怕崩</div>
+        </div>
+        <div class="slide-num">05 / 08</div>
+      </div>
+
+      <div class="two-col">
+        <div class="card col-card">
+          <div class="col-title" style="color:#7dd3fc">💻 显卡适配与兜底</div>
+
+          <div class="feat-item">
+            <div class="feat-num num-blue">4GB</div>
+            <div class="feat-body">
+              <h3>全能轻薄本特供模式（启动选 2）</h3>
+              <p>专门针对 <strong>RTX 3050 这类 4G 全能轻薄本</strong> 做了低显存特化（注：不保证所有老旧或低端独显都能跑通）。</p>
+            </div>
+          </div>
+
+          <div class="feat-item">
+            <div class="feat-num num-amber">CPU</div>
+            <div class="feat-body">
+              <h3>没独显 / 显存爆了自动降级</h3>
+              <p>不会直接报错闪退，自动切到 CPU 慢速跑完，并在页面明确提醒你。</p>
+            </div>
+          </div>
+
+          <div class="feat-item">
+            <div class="feat-num num-green">2×</div>
+            <div class="feat-body">
+              <h3>自带歌词免识词，4G 压力更小</h3>
+              <p>只要喂入 LRC/TXT 歌词文本，直接省掉大型识词模型的显存与加载时间，低显存独显也能更稳跑完。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card col-card">
+          <div class="col-title" style="color:#6ee7b7">🌙 挂机一整晚的底气</div>
+
+          <div class="feat-item">
+            <div class="feat-num num-green">100</div>
+            <div class="feat-body">
+              <h3>单批 100 首 · 坏歌跳过 · 满盘暂停</h3>
+              <p>某首歌出问题绝不连累后面几十首；硬盘快满自动暂停，清出空间接着跑。</p>
+            </div>
+          </div>
+
+          <div class="feat-item">
+            <div class="feat-num num-purple">续跑</div>
+            <div class="feat-body">
+              <h3>断电 / 关机一键「继续剩余」</h3>
+              <p>跑一半关机了？下次点一下「继续剩余」，已扒完的绝不重跑，拖大文件夹也能续传。</p>
+            </div>
+          </div>
+
+          <div class="feat-item">
+            <div class="feat-num num-rose">7天</div>
+            <div class="feat-body">
+              <h3>回收站找回 + 报错一键诊断包</h3>
+              <p>误删工程 7 天内一键恢复；真遇到玄学报错，点一下「诊断包」即可发给 AI 排查。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 6: VS VOCAL2MIDI ==================== -->
+    <section class="slide" data-title="同类开源怎么选 · 对比 Vocal2Midi">
+      <div class="slide-head">
+        <div>
+          <div class="slide-kicker">05 · COMPARISON</div>
+          <div class="slide-title">同样支持批量与 GPU，两者差异在哪？</div>
+        </div>
+        <div class="slide-num">06 / 08</div>
+      </div>
+
+      <table class="vs-table">
+        <thead>
+          <tr>
+            <th>核心差异</th>
+            <th style="color:#7dd3fc">SheetSage2 Studio V2（本项目）</th>
+            <th style="color:#d5dfef">Vocal2Midi（优秀开源同类）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>要不要先分轨</td>
+            <td><strong>原曲混音直接丢进去就能扒</strong>（有干声也能用，省掉分轨）</td>
+            <td>主打<strong>干净人声干声</strong>扒谱（原曲通常需先分离伴奏）</td>
+          </tr>
+          <tr>
+            <td>一次给什么</td>
+            <td><strong>旋律 + 变速 + 拍号 + 调性 + 和弦轨</strong>全套乐理骨架一次出齐</td>
+            <td>专注把人声主旋律与音高扒准，导出 MIDI / USTX / VSQX</td>
+          </tr>
+          <tr>
+            <td>语种与日语</td>
+            <td>主打<strong>中 / 粤 / 英 / 韩 4 语种</strong>（多支持韩语）</td>
+            <td><strong>有日语需求直接选它</strong>（可直出罗马音，效果比我们更好；无韩语）</td>
+          </tr>
+          <tr>
+            <td>文本输入</td>
+            <td><strong>支持 LRC / TXT 文本输入</strong>，省掉听歌识词耗时，<strong>4G 压力小</strong></td>
+            <td>不支持直接喂入歌词文本（依赖音频识词），桌面端 + 批量处理</td>
+          </tr>
+          <tr>
+            <td>导出与硬件</td>
+            <td>N 卡为主（含 4G 特供 / 退 CPU）</td>
+            <td>支持 CUDA / DirectML / Metal，对 <strong>A 卡、核显及 Mac</strong> 也很友好</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="tip-bar" style="background:rgba(56,189,248,0.09); border-color:rgba(56,189,248,0.3); color:#bae6fd;">
+        <strong>一句话选型：</strong><strong>有日语需求 / 干声精扒 / Mac</strong> 直接选 <strong>Vocal2Midi</strong>；做<strong>中粤英韩、免分轨丢原曲、喂文本省显存直出 SynthV</strong>，选 <strong>SheetSage2 Studio</strong>。
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 7: LIVE DEMO ==================== -->
+    <section class="slide" data-title="实机演示 · 批量拖拽与四语种直出">
+      <div class="slide-head">
+        <div>
+          <div class="slide-kicker">06 · LIVE DEMO</div>
+          <div class="slide-title">不吹牛，直接看实机录屏：批量拖拽 → 效果直出</div>
+        </div>
+        <div class="slide-num">07 / 08</div>
+      </div>
+
+      <div class="demo-steps">
+        <div class="card step-box" style="border-color: rgba(56,189,248,0.42);">
+          <div class="step-hero num-amber">4<span style="font-size:34px"> 首 · 4 语种</span></div>
+          <h3>整夹拖入 <span class="mono" style="color:#fcd34d">F:\测试</span>，自动配词排队开跑</h3>
+          <ul class="song-list">
+            <li class="song-item">
+              <span>忘川风华录 - 妄语人间</span>
+              <span class="song-badge" style="background:var(--accent-soft);color:#7dd3fc">中文</span>
+            </li>
+            <li class="song-item">
+              <span>陈奕迅 - 浮夸</span>
+              <span class="song-badge" style="background:var(--green-soft);color:#6ee7b7">粤语</span>
+            </li>
+            <li class="song-item">
+              <span>HOYO-MiX / 當山みれい - 无中生有</span>
+              <span class="song-badge" style="background:var(--amber-soft);color:#fcd34d">英语</span>
+            </li>
+            <li class="song-item">
+              <span>沈佳润Nina - One Spot</span>
+              <span class="song-badge" style="background:var(--rose-soft);color:#fda4af">韩语</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="card step-box">
+          <div class="step-hero num-green">0<span style="font-size:34px"> 手修</span></div>
+          <h3>丢进 SynthV 听原始成品</h3>
+          <p>整批跑完一键打包导出全部 <span class="mono">.svp</span>，不修一个字，直接拖进 Synthesizer V 试听真实扒谱与四语种挂字效果。</p>
+          <div style="margin-top:auto; padding-top:28px; display:flex; flex-direction:column; gap:14px;">
+            <span class="pill green">真实未精修直出</span>
+            <span class="pill amber">四语种同台验货</span>
+            <span class="pill accent">全流程一镜到底</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 8: OUTRO ==================== -->
+    <section class="slide outro" data-title="结尾 · 点个 Star &amp; 一起打磨">
+      <div class="cover-tag" style="margin-bottom:24px;">FREE &amp; OPEN SOURCE</div>
+      <h1>觉得好用，欢迎去点个 Star ★</h1>
+      <p style="font-size:30px; color:#d6e0f0; max-width:1180px; line-height:1.5;">
+        你的 Star 就是我继续维护和更新的最大动力
+      </p>
+      <div class="repo-box">https://github.com/3253473591/sheetsage2-webui</div>
+
+      <div style="font-size:25px; font-weight:700; color:#fcd34d; margin-bottom:22px;">
+        想让扒谱和挂字越用越准？欢迎把你的对比文件通过 Issue 或网盘发我：
+      </div>
+      <div class="contrib-grid">
+        <div class="contrib-card">
+          <div class="mono">自动扒谱 .svp</div>
+          <p>软件直接导出的原始工程</p>
+        </div>
+        <div class="contrib-card">
+          <div class="mono">人工精修 .svp</div>
+          <p>你自己修好后的成品工程</p>
+        </div>
+        <div class="contrib-card">
+          <div class="mono">lyrics.json</div>
+          <p>工程目录里的歌词文件</p>
+        </div>
+        <div class="contrib-card">
+          <div class="mono">project.json</div>
+          <p>工程目录里的谱面文件</p>
+        </div>
+      </div>
+
+      <div style="font-size:19px; color:var(--text-muted);">
+        模型权重为非商用许可（CC BY-NC），仅供个人学习与非商用翻唱调教使用
+      </div>
+    </section>
+
+    <div id="progress"><div id="progress-bar"></div></div>
+  </div>
+</div>
+
+<div id="hud">
+  <button id="btn-prev">← 上一页</button>
+  <span id="hud-counter" class="mono">1 / 8</span>
+  <button id="btn-next">下一页 →</button>
+  <button id="btn-grid">总览</button>
+  <button id="btn-fs">全屏</button>
+  <button id="btn-hide">隐藏</button>
+</div>
+
+<div id="overview">
+  <h2>幻灯片总览（点击跳转 / 按 Esc 关闭）</h2>
+  <div class="ov-grid" id="ov-grid"></div>
+</div>
+
+<script>
+(function () {
+  const deck = document.getElementById("deck");
+  const slides = Array.from(document.querySelectorAll(".slide"));
+  const counter = document.getElementById("hud-counter");
+  const progressBar = document.getElementById("progress-bar");
+  const hud = document.getElementById("hud");
+  const overview = document.getElementById("overview");
+  const ovGrid = document.getElementById("ov-grid");
+  let current = 0;
+
+  function fit() {
+    const scale = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
+    deck.style.transform = `scale(${scale})`;
+  }
+  window.addEventListener("resize", fit);
+  fit();
+
+  function renderOverview() {
+    ovGrid.innerHTML = "";
+    slides.forEach((s, i) => {
+      const div = document.createElement("div");
+      div.className = "ov-item" + (i === current ? " current" : "");
+      div.innerHTML = `<div class="ov-idx">SLIDE ${String(i + 1).padStart(2, "0")}</div><div class="ov-title">${s.dataset.title || ""}</div>`;
+      div.addEventListener("click", () => {
+        go(i);
+        overview.classList.remove("open");
+      });
+      ovGrid.appendChild(div);
+    });
+  }
+
+  function go(index) {
+    const target = Math.max(0, Math.min(slides.length - 1, index));
+    slides.forEach((s, i) => {
+      s.classList.remove("active", "prev");
+      if (i === target) s.classList.add("active");
+      else if (i < target) s.classList.add("prev");
+    });
+    current = target;
+    counter.textContent = `${current + 1} / ${slides.length}`;
+    progressBar.style.width = `${((current + 1) / slides.length) * 100}%`;
+    if (overview.classList.contains("open")) renderOverview();
+  }
+
+  document.getElementById("btn-prev").addEventListener("click", () => go(current - 1));
+  document.getElementById("btn-next").addEventListener("click", () => go(current + 1));
+  document.getElementById("btn-grid").addEventListener("click", () => {
+    overview.classList.toggle("open");
+    if (overview.classList.contains("open")) renderOverview();
+  });
+  document.getElementById("btn-fs").addEventListener("click", () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+    else document.exitFullscreen?.();
+  });
+  document.getElementById("btn-hide").addEventListener("click", () => {
+    hud.classList.toggle("hidden");
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight" || e.key === " " || e.key === "PageDown") {
+      e.preventDefault(); go(current + 1);
+    } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+      e.preventDefault(); go(current - 1);
+    } else if (e.key === "Home") {
+      go(0);
+    } else if (e.key === "End") {
+      go(slides.length - 1);
+    } else if (e.key.toLowerCase() === "f") {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+      else document.exitFullscreen?.();
+    } else if (e.key.toLowerCase() === "g") {
+      overview.classList.toggle("open");
+      if (overview.classList.contains("open")) renderOverview();
+    } else if (e.key.toLowerCase() === "h") {
+      hud.classList.toggle("hidden");
+    } else if (e.key === "Escape") {
+      overview.classList.remove("open");
+    }
+  });
+
+  go(0);
+})();
+</script>
+</body>
+</html>

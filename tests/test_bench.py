@@ -291,3 +291,27 @@ def test_manual_triplet_share_sees_triplets_and_ignores_straight():
     # 直线八分音符间隔 0.25s
     straight = [Note(0.25 * i, 0.25 * i + 0.1, 60, "x") for i in range(24)]
     assert manual_triplet_share(straight, 120.0) == 0.0
+
+
+def test_ja_romaji_norm_and_shift_ge2_wrong_pron():
+    """日语罗马音人工谱归一化 + 统计偏移>=2与同音符读音错，且不误伤混唱英文词。"""
+    manual = [
+        _note(1.0, 1.4, "ba"),
+        _note(1.5, 1.9, "sho"),
+        _note(2.0, 2.4, "hold"),
+        _note(2.5, 2.9, "か"),
+        _note(3.0, 3.4, "き"),
+        _note(3.5, 3.9, "く"),
+    ]
+    chars = [
+        Char("ば", 1.0, 1.3),
+        Char("しょ", 1.5, 1.8),
+        Char("hold", 2.0, 2.3),
+        Char("は", 2.5, 2.8),   # 同音符但读音不同（wrong_pron）
+        Char("く", 2.95, 3.1),  # 落到 index=4，与 manual[5] 差 -1；若加前移再测 >=2
+    ]
+    res = score_alignment(manual, chars, offset=0.0)
+    assert res["content"] == 4
+    assert res["exact"] == 3
+    assert res["wrong_pron"] >= 1
+    assert res["shift_ge2"] == 0

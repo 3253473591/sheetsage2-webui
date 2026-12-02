@@ -891,3 +891,31 @@ def test_transcribe_sections_korean_mixed_calls_qwen_on_demand_and_english_to_ti
     assert aligner_calls == [("사랑해", ["Korean"])]
     assert tifa_calls == [("Baby come on", "en")]
     assert [c.text for c in run.chars] == ["사", "랑", "해", "Baby"]
+
+
+def test_tifa_ja_context_kana_and_nbest_cap(tmp_path):
+    """日语 TIFA：整句上下文转假名避免脱离语境的音读/连浊/ワスレレ，且保留混唱英文词。"""
+    from types import SimpleNamespace
+    from sheetsage2_webui.tifa_align import TifaAligner, ja_g2p_available
+
+    if not ja_g2p_available():
+        pytest.skip("unidic/fugashi not installed")
+
+    aligner = TifaAligner(tmp_path / "model.pt", language="ja")
+    aligner._g2p = SimpleNamespace(
+        converters=[SimpleNamespace(id="japanese-mecab", kwargs={"nbest": 32})]
+    )
+    aligner._apply_unidic()
+    assert aligner._g2p.converters[0].kwargs["nbest"] == 1
+
+    # 脱离语境会误读为 ワスレレ / ビ / チュ / セ / ブツ / メ / イチツ 的词，整句上下文必须读准
+    out = aligner._ja_context_kana("泣いて大抵忘れられるよ 花一つ あの日から僕の中に 赤と青が出会う時 脈を打つ君の命 baby")
+    assert "ワスレラレル" in out
+    assert "ワスレレ" not in out
+    assert "ハナヒトツ" in out
+    assert "アノヒ" in out
+    assert "ナカニ" in out
+    assert "アオガ" in out
+    assert "デアウトキ" in out
+    assert "ウツキミノイノチ" in out
+    assert out.endswith("baby")

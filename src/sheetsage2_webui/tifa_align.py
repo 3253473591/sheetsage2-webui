@@ -723,6 +723,52 @@ class TifaAligner:
             parts.append(str(reading))
         return _kata_to_hira("".join(parts))
 
+    def _ja_tagger(self) -> Any:
+        if self._tagger is not None:
+            return self._tagger
+        dicdir = unidic_dir()
+        if dicdir is None:
+            return None
+        import fugashi
+
+        dicdir = dicdir.resolve()
+        self._tagger = fugashi.Tagger(
+            f'-r "{(dicdir / "mecabrc").as_posix()}" -d "{dicdir.as_posix()}"'
+        )
+        return self._tagger
+
+    def _ja_context_kana(self, text: str) -> str:
+        """日语：用 MeCab 整句上下文读音把汉字词先转成片假名。
+
+        上游 `g2pflow` 的 `japanese-mecab` 在分词后会脱离句子语境、对单个词调
+        `nbestToNodeList(word, 32)`，导致把「日→ビ」「中→チュ」「青→セ」「命→メ」
+        「忘れ→ワスレレ」等连浊/音读/长尾读音塞进对齐图。先按句子语境取 `pron`
+        再交给 TIFA，既保住完整语境读音，又保留混唱英文词与空白分隔。
+        """
+        tagger = self._ja_tagger()
+        if tagger is None or not text:
+            return text
+        parts: list[str] = []
+        for chunk in re.split(r"(\s+)", text):
+            if not chunk or chunk.isspace():
+                parts.append(chunk)
+                continue
+            tokens: list[str] = []
+            for node in tagger(chunk):
+                surface = node.surface
+                pron = getattr(node.feature, "pron", None)
+                if (
+                    pron
+                    and pron not in ("*", "-")
+                    and any(ord(ch) > 127 for ch in surface)
+                    and any(0x3040 <= ord(ch) <= 0x30FF for ch in pron)
+                ):
+                    tokens.append(pron)
+                else:
+                    tokens.append(surface)
+            parts.append("".join(tokens))
+        return "".join(parts)
+
     def _apply_unidic(self) -> None:
         """日语：有本地 UniDic 就把 `unidic_dir` 塞给 japanese-mecab 转换器。"""
         if str(self.language) not in ("ja", "jpn"):
@@ -733,6 +779,10 @@ class TifaAligner:
         for converter in getattr(self._g2p, "converters", ()):
             if getattr(converter, "id", "") == "japanese-mecab":
                 converter.kwargs["unidic_dir"] = str(dicdir.resolve())
+                # TIFA 默认 nbest=32 会把 UniDic 的冷僻读音/连浊/单字音读（如 忘れ->ワスレレ、
+                # 青->セー、命->メー、中->チュー、日->ビ）塞进候选路径，Viterbi 极易在长音/短音处抄近路；
+                # 压到 nbest=1 仅保留首推读音，避免跨词性/音读串音。
+                converter.kwargs["nbest"] = 1
         _ensure_unidic_module(dicdir)
 
     def _apply_korean(self) -> None:
@@ -801,6 +851,8 @@ class TifaAligner:
         for index, (audio, text) in enumerate(items):
             audio = Path(audio)
             cleaned = _sanitize_tifa_text(text) or text
+            if str(self.language) in ("ja", "jpn"):
+                cleaned = self._ja_context_kana(cleaned)
             audio.with_suffix(".txt").write_text(cleaned, encoding="utf-8")
             key = f"s{index:03d}_{audio.stem}"
             filemap[key] = audio

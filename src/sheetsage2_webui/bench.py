@@ -431,12 +431,40 @@ def score_alignment(manual: Sequence[Note], chars: Sequence[Char],
         kept.append((index, text))
     manual_heads = normalize_latin_heads(kept)
     generated_heads = normalize_latin_heads(generated_heads)
+    # 日语人工谱常混标罗马音（ba/sho/nu/o/dan）或片假名：仅在歌曲含假名且对侧不存在该拉丁词时
+    # 才映射为平假名，避免误伤日英混唱里的英文词（hold/my/hand/to/me）。
+    has_kana = any(
+        0x3040 <= ord(ch) <= 0x30FF
+        for _, text in (*manual_heads, *generated_heads)
+        for ch in text
+    )
+    if has_kana:
+        from .tifa_align import _ROMAJI_TO_HIRA, _kata_to_hira
+
+        def _norm_ja_heads(
+            seq: Sequence[tuple[int, str]], other_latin: set[str],
+        ) -> list[tuple[int, str]]:
+            out_ja: list[tuple[int, str]] = []
+            for idx, txt in seq:
+                t = _kata_to_hira(txt)
+                low = t.lower()
+                if low in _ROMAJI_TO_HIRA and low not in other_latin:
+                    t = _ROMAJI_TO_HIRA[low]
+                out_ja.append((idx, t))
+            return out_ja
+
+        gen_latin = {t.lower() for _, t in generated_heads if t.isascii()}
+        man_latin = {t.lower() for _, t in manual_heads if t.isascii()}
+        manual_heads = _norm_ja_heads(manual_heads, gen_latin)
+        generated_heads = _norm_ja_heads(generated_heads, man_latin)
+
     manual_text = [text for _, text in manual_heads]
     generated_text = [text for _, text in generated_heads]
 
     matched = 0
     exact = 0
     pm1 = 0
+    shift_ge2 = 0
     boundary_gt1s = 0
     for left, right in align_tokens(manual_text, generated_text):
         matched += 1
@@ -445,8 +473,16 @@ def score_alignment(manual: Sequence[Note], chars: Sequence[Char],
         delta = generated_index - manual_index
         exact += int(delta == 0)
         pm1 += int(abs(delta) <= 1)
+        shift_ge2 += int(abs(delta) >= 2)
         if abs(manual[manual_index].start - manual[generated_index].start) > 1.0:
             boundary_gt1s += 1
+
+    # 同音符有挂字、但读音/字面不一致（如 忘れ→わすれれ 或 日→び）
+    gen_by_note = {idx: txt for idx, txt in generated_heads}
+    wrong_pron = sum(
+        1 for idx, mtxt in manual_heads
+        if idx in gen_by_note and gen_by_note[idx] != mtxt
+    )
 
     missing = sum(1 for index, _text in manual_heads
                   if not str(fill.lyrics[index] if index < len(fill.lyrics)
@@ -474,6 +510,8 @@ def score_alignment(manual: Sequence[Note], chars: Sequence[Char],
         "exact_ratio": round(exact / heads, 4) if heads else 0.0,
         "pm1": pm1,
         "pm1_ratio": round(pm1 / heads, 4) if heads else 0.0,
+        "shift_ge2": shift_ge2,
+        "wrong_pron": wrong_pron,
         "missing": missing,
         "markers": markers,
         "marker_hit": marker_hit,
@@ -494,7 +532,11 @@ def best_offset(manual: Sequence[Note], chars: Sequence[Char],
                 *, max_abs: float = DEFAULT_MAX_OFFSET,
                 step: float = DEFAULT_OFFSET_STEP,
                 greedy: bool = False) -> tuple[float, dict[str, Any]]:
-    """搜一个全局 offset（加到 chars 上），使 content 最大；同分取距离小、|offset| 小。"""
+    """搜一个全局 offset（加到 chars 上），使 exact/±1 最大；同分再看 content、距离小、|offset| 小。
+
+    不能把 `content` 放第一：边缘多蹭 1~2 个字就会把整首歌偏移拉偏半拍（如《DAN DAN》
+    `+1.12s` content 373 vs `+0.86s` 371，但 exact 从 77.9% 暴跌到 15.9%）。
+    """
     steps = int(round(max_abs / step))
     best: tuple[tuple[float, float, float, float, float], float,
                 dict[str, Any]] | None = None
@@ -502,7 +544,7 @@ def best_offset(manual: Sequence[Note], chars: Sequence[Char],
         offset = index * step
         result = score_alignment(manual, chars, offset=offset, greedy=greedy)
         # 同分时先看「字到最近音的距离」（越小越可信），再看 |offset| 小。
-        key = (result["content"], result["exact"], result["pm1"],
+        key = (result["exact"], result["pm1"], result["content"],
                -result["distance"], -abs(offset))
         if best is None or key > best[0]:
             best = (key, offset, result)
@@ -892,6 +934,8 @@ def summarize(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     marker_hit = sum(row["marker_hit"] for row in rows)
     marker_any = sum(row.get("marker_any", 0) for row in rows)
     missing = sum(row.get("missing", 0) for row in rows)
+    shift_ge2 = sum(row.get("shift_ge2", 0) for row in rows)
+    wrong_pron = sum(row.get("wrong_pron", 0) for row in rows)
     boundary_gt1s = sum(row.get("boundary_gt1s", 0) for row in rows)
     adlib_excluded = sum(row.get("adlib_excluded", 0) for row in rows)
     ratios = [row["exact"] / row["heads"] for row in rows if row["heads"]]
@@ -914,6 +958,8 @@ def summarize(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "marker_any": marker_any,
         "marker_any_ratio": marker_any / markers if markers else 0.0,
         "missing": missing,
+        "shift_ge2": shift_ge2,
+        "wrong_pron": wrong_pron,
         "hidden_ratio": missing / heads if heads else 0.0,
         "boundary_gt1s": boundary_gt1s,
         "boundary_ratio": boundary_gt1s / heads if heads else 0.0,

@@ -68,7 +68,9 @@ def _print_summary(label: str, rows: list[dict]) -> dict:
         print(f"      hidden {stats['missing']}/{stats['heads']} "
               f"({stats['hidden_ratio']:.1%})   "
               f"|Δ|>1s {stats['boundary_gt1s']}/{stats['heads']} "
-              f"({stats['boundary_ratio']:.1%})")
+              f"({stats['boundary_ratio']:.1%})   "
+              f"偏移≥2 {stats.get('shift_ge2', 0)}   "
+              f"有字读音错 {stats.get('wrong_pron', 0)}")
     return stats
 
 
