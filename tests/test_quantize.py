@@ -247,20 +247,30 @@ def test_max_shift_cap_is_what_keeps_the_clip_criteria():
 
 
 def test_single_note_snaps_to_the_nearest_grid_column():
-    """只有一个音、没有强拍可换时，目标函数只剩"位移²"，于是就是就近吸附。
-
-    网格步长是 20 tick（一拍的 1/96），已经落在这套网格上的音**一个都不动**。
-    """
+    """只有一个音时：已在强/正规网格上的音原样保留；窗口内有更强拍点时首音也能自由吸附。"""
     cases = {
-        (0, 1900): (0, 1900),          # 1900 = 20 × 95，本来就在网格上
-        (2000, 3900): (2000, 3900),    # 同上
-        (100, 340): (100, 340),        # 同上
-        (1990, 2010): (2000, 2020),    # 1990 不在网格上 → 两个边界各挪 10 tick
+        (0, 1900): (0, 1900),          # 0 已经是拍头，不动
+        (1920, 3840): (1920, 3840),    # 拍头 → 拍头，不动
+        (240, 480): (240, 480),        # 32 分 → 16 分，不动
+        (2000, 3900): (2040, 3900),    # 2000（1/24 拍）距 2040（64 分）仅 2 列，首音可吸附过去
     }
     for notes, expected in cases.items():
         result = smart_quantize_musical([notes], simplicity=0.0, ticks_per_quarter=PPQ)
         assert result.ok, result.message
         assert result.notes == [expected]
+
+
+def test_first_note_snaps_to_beat_instead_of_locking_to_anchor():
+    """真事故回归（《光芒》首音「纯」）：raw_tick=99852 距拍头 99840 仅 12 tick，
+    旧实现把 r==0 死锁在 anchor=99860（52 + 1/96 拍），修复后应吸回 99840（52.0 拍）。
+    """
+    result = smart_quantize_musical(
+        [(99852, 100326), (100326, 100800), (100800, 102720)],
+        simplicity=0.0,
+        ticks_per_quarter=PPQ,
+    )
+    assert result.ok, result.message
+    assert result.notes[0] == (99840, 100320)
 
 
 def test_off_grid_note_snaps_to_the_nearest_column():

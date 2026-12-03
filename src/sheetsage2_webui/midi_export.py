@@ -37,7 +37,8 @@ from .svp import (
 #: 导出 MIDI 的 PPQ（与 SVP / 常见 DAW 一致，1920 ÷ 4 精确整除）。
 MIDI_PPQ = 480
 #: 编码逻辑版本：改动算法时 +1，使旧缓存自动失效。
-MIDI_EXPORT_REVISION = 1
+#: 2 = 锁定恒速（手输 BPM）按全曲强拍中位数对齐相位并吸附到 32 分音符网格。
+MIDI_EXPORT_REVISION = 2
 
 _PART_TRACK_INFO: dict[str, tuple[str, int]] = {
     "vocal": ("Vocal", 0),

@@ -101,6 +101,49 @@ def test_build_midi_constant_mode_locks_single_tempo(out_dir: Path):
     assert tempos == [100.0]
 
 
+def test_constant_mode_aligns_phase_and_snaps_to_32nd_grid(tmp_path: Path):
+    """手输 BPM 导出：即使第 1 小节有抖动，也能按全曲强拍中位数对齐相位并 100% 吸附到 32 分网格（60 SV tick）。"""
+    # 模拟《光芒》：第 1 小节慢了 0.06s，后面 5 个小节稳定在 120 BPM（2.0s/小节）
+    measures = [
+        {"index": 0, "start": 0.0, "end": 0.25, "tick_start": 0, "tick_end": 960,
+         "numerator": 1, "denominator": 8, "bpm": 120.0, "is_pickup": True},
+        {"index": 1, "start": 0.25, "end": 2.31, "tick_start": 960, "tick_end": 8640,
+         "numerator": 4, "denominator": 4, "bpm": 116.5, "is_pickup": False},
+    ]
+    for idx in range(2, 7):
+        start = 2.31 + (idx - 2) * 2.0
+        measures.append({
+            "index": idx, "start": start, "end": start + 2.0,
+            "tick_start": 960 + (idx - 1) * 7680, "tick_end": 960 + idx * 7680,
+            "numerator": 4, "denominator": 4, "bpm": 120.0, "is_pickup": False,
+        })
+    proj = {
+        "ppq": 1920,
+        "duration_seconds": 12.5,
+        "timeline": {"measures": measures},
+        "tracks": [
+            {"id": "vocal", "notes": [
+                {"tick": 8640, "dur": 480, "pitch": 62},     # bar 2 beat 1（原始 2.31s）
+                {"tick": 9120, "dur": 480, "pitch": 64},     # bar 2 beat 1.25
+                {"tick": 9600, "dur": 1920, "pitch": 65},    # bar 2 beat 1.5
+            ]},
+        ],
+    }
+    (tmp_path / "project.json").write_text(json.dumps(proj), encoding="utf-8")
+
+    payload, _ = midi_export.build_midi(tmp_path, parts=("vocal",), tempo_mode="constant", manual_bpm=120.0)
+    mid = mido.MidiFile(file=io.BytesIO(payload))
+    abs_t = 0
+    onsets = []
+    for msg in mid.tracks[1]:
+        abs_t += msg.time
+        if msg.type == "note_on" and msg.velocity > 0:
+            onsets.append(abs_t)
+    # 全部落到 32 分网格（60 SV tick）上，且首音准确落在 bar 2 拍头（240 + 1920 = 2160）
+    assert all(t % svp.CONSTANT_SNAP_SV_TICKS == 0 for t in onsets)
+    assert onsets == [2160, 2280, 2400]
+
+
 def test_midi_cache_key_varies_with_options():
     k1 = midi_export.midi_cache_key(("vocal",), rev=1)
     k2 = midi_export.midi_cache_key(("vocal", "chords"), rev=1)

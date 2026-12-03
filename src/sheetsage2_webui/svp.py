@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import statistics
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -51,7 +52,10 @@ SVP_VERSION = "1.9"
 #: 4 = 音符换算改成"起点/终点各自换算 + 同轨不叠音"（之前分开 round 会叠 1 tick）。
 #: 7 = 修复弱起小节错位：前置虚拟 bar 0 给 libresvip 消费，保留真实弱起小节为 SV bar 1，
 #:     避免 libresvip 丢弃 bar 0 却不平移音符导致强弱拍整体错位。
-EXPORT_REVISION = 7
+#: 8 = 锁定恒速（手输 BPM）导出时按全曲强拍中位数对齐相位，并吸附到 32 分音符网格（60 SV tick）。
+EXPORT_REVISION = 8
+#: 锁定恒速（手输 BPM）重排后的网格吸附步长（SV/MIDI 域 480 PPQ 下，60 tick = 32 分音符 = 1/8 拍）。
+CONSTANT_SNAP_SV_TICKS = 60
 #: libresvip `SynthVGenerator` 会跳过 `time_signature_list[0]` 并把所有速度点前移
 #: `first_bar_tick`，但**不会**平移音符。前置一个 4/4 虚拟 bar 0（1920 SV tick），
 #: 让 libresvip 消费这个虚拟小节，我们的真实小节（含弱起）和音符就能逐 tick 对齐。
@@ -360,6 +364,44 @@ def _synth_tick_to_sec(tick: float, measures: Sequence[Mapping[str, Any]], ppq: 
     return cursor_sec + (tick - last_end) / ppq * (60.0 / last_bpm)
 
 
+def _aligned_anchor_sec(
+    measures: Sequence[Mapping[str, Any]],
+    anchor_sec: float,
+    manual_bpm: float,
+) -> float:
+    """用全曲非弱起小节的强拍位置拟合 `manual_bpm` 下的中位数相位，修正单点首小节抖动。
+
+    实测《光芒》第 1 小节模型估出 101.27 BPM（比主段 104 BPM 慢 ~60ms），若直接拿
+    `measures[1].start` 当锚点，后面 327 个音符会统一偏 +51 SV tick。
+    按拍长取模求中位数相位残差（`[-0.5, 0.5]` 拍），既消除整曲系统偏移，
+    又自然兼容 1× / 2× 手输 BPM（不会把强拍搬错小节）。
+    """
+    if manual_bpm <= 0:
+        return anchor_sec
+    beat_sec = 60.0 / manual_bpm
+    fracs: list[float] = []
+    for row in measures:
+        if bool(row.get("is_pickup")):
+            continue
+        start = row.get("start")
+        if start is None:
+            continue
+        beats = (float(start) - anchor_sec) / beat_sec
+        fracs.append(beats - round(beats))
+    if len(fracs) < 4:
+        return anchor_sec
+    return anchor_sec + statistics.median(fracs) * beat_sec
+
+
+def _snap_sv_tick(sv_tick: float, anchor_sv_tick: int, grid: int = CONSTANT_SNAP_SV_TICKS) -> int:
+    """把 SV/MIDI 域浮点 tick 按锚点吸附到 `grid`（默认 60 = 32 分音符）。"""
+    if grid <= 1:
+        return max(0, round(sv_tick))
+    rel = float(sv_tick) - anchor_sv_tick
+    snapped = anchor_sv_tick + round(rel / grid) * grid
+    return max(0, int(snapped))
+
+
 def _make_tick_mapper(
     timeline_block: Mapping[str, Any],
     timeline: Timeline,
@@ -373,14 +415,18 @@ def _make_tick_mapper(
     - `auto` / `segmented` + `bpm_scale == 1.0`：原样换算（零改动）。
     - `auto` / `segmented` + `bpm_scale != 1.0`：以第 1 小节为锚点按倍率缩放 tick，
       保持 bar 1 对齐与真实音频时长不变。
-    - `constant`（`manual_bpm`）：保持音符真实秒数不变，按单一恒定速度重新映射到 tick 网格。
+    - `constant`（`manual_bpm`）：保持音符真实秒数不变，按全曲强拍中位数相位对齐后
+      重新映射到 `manual_bpm` 的 tick 网格，并吸附到 32 分音符（60 SV tick）。
     """
     measures = timeline_block.get("measures") or []
     ppq = int(timeline.ppq or 1920)
     anchor_tick, anchor_sec = _first_bar_anchor(measures)
+    anchor_sv_tick = to_sv_tick(anchor_tick)
     has_real_secs = any(m.seconds > 0 for m in timeline.measures)
     if not has_real_secs and measures:
         anchor_sec = _synth_tick_to_sec(anchor_tick, measures, ppq)
+    elif tempo_mode == "constant" and manual_bpm is not None:
+        anchor_sec = _aligned_anchor_sec(measures, anchor_sec, manual_bpm)
 
     def scale_our_tick(our_tick: float) -> float:
         if tempo_mode == "constant" and manual_bpm is not None:
@@ -404,7 +450,11 @@ def _make_tick_mapper(
                     s1 = _synth_tick_to_sec(t1, measures, ppq)
             nt0 = max(0.0, anchor_tick + (s0 - anchor_sec) * (manual_bpm / 60.0) * ppq)
             nt1 = max(0.0, anchor_tick + (s1 - anchor_sec) * (manual_bpm / 60.0) * ppq)
-            return to_sv_tick(nt0), to_sv_tick(nt1)
+            st0 = _snap_sv_tick(nt0 / PPQ_SCALE, anchor_sv_tick)
+            st1 = _snap_sv_tick(nt1 / PPQ_SCALE, anchor_sv_tick)
+            if st1 <= st0:
+                st1 = st0 + CONSTANT_SNAP_SV_TICKS
+            return st0, st1
         t0 = float(raw.get("tick") or 0)
         t1 = t0 + float(raw.get("dur") or 0)
         return to_sv_tick(scale_our_tick(t0)), to_sv_tick(scale_our_tick(t1))
@@ -412,7 +462,7 @@ def _make_tick_mapper(
     def sec_to_sv_tick(sec: float) -> int:
         if tempo_mode == "constant" and manual_bpm is not None:
             nt = max(0.0, anchor_tick + (sec - anchor_sec) * (manual_bpm / 60.0) * ppq)
-            return to_sv_tick(nt)
+            return _snap_sv_tick(nt / PPQ_SCALE, anchor_sv_tick)
         return to_sv_tick(scale_our_tick(timeline.sec_to_tick(sec)))
 
     return note_window, sec_to_sv_tick, scale_our_tick

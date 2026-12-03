@@ -257,12 +257,20 @@ def smart_quantize(
     R = len(records)
 
     # ---- 2. 锚点与总列数 ----
+    # 锚点向左预留 pad_cols 列，让第 1 个音符（r == 0）也能在 ±max_shift 窗口内向左吸附
+    # （例如《光芒》首音 raw_tick=99852，旧实现硬锁在 99860 无法向左吸回 99840 拍头）。
     first = records[0][0]
     if first >= 0:
-        anchor = (first + grid // 2) // grid * grid
+        first_col = (first + grid // 2) // grid
     else:
-        anchor = -(((-first) + grid // 2) // grid * grid)
+        first_col = -(((-first) + grid // 2) // grid)
+    pad_cols = min(band, max_shift) if (max_shift is not None and max_shift >= 0) else band
+    anchor_col = max(0, first_col - pad_cols) if first >= 0 else (first_col - pad_cols)
+    anchor = anchor_col * grid
     rel = [(s - anchor, e - anchor) for s, e, _ in records]
+    raw_span = records[-1][1] - records[0][0]
+    if raw_span <= 0 or (raw_span + grid // 2) // grid <= 0:
+        return Result(ok=False, message="跨度退化（全部音符挤在同一个网格点）")
     span = rel[-1][1]
     if span > 0:
         col_count = (span + grid // 2) // grid            # 四舍五入（半数进位）
@@ -303,6 +311,9 @@ def smart_quantize(
 
     dur_ticks = [r1 - r0 for r0, r1 in rel]
 
+    start_col_0 = round(rel[0][0] / grid)
+    first_limit = max_shift if (max_shift is not None and max_shift >= 0) else band
+
     for r in range(R):
         wlo, whi = lo[r], hi[r]
         dcols = dur_ticks[r] // grid
@@ -312,9 +323,10 @@ def smart_quantize(
             # ---- s0[r][c] ----
             # 距离一律按**一拍**归一（`norm`），不是按小节：这是 V1→V2 的关键改动。
             if r == 0:
-                if c == 0:
-                    d = abs(0 - rel[0][0])                      # 锚点取整的残差
-                    s0 = metric_bonus(anchor, lam, beat) - 0.5 * (d / norm) ** 2
+                if abs(c - start_col_0) <= first_limit:
+                    pos = anchor + grid * c
+                    d = abs(grid * c - rel[0][0])
+                    s0 = metric_bonus(pos, lam, beat) - 0.5 * (d / norm) ** 2
                 else:
                     s0 = NEG_INF
             else:
