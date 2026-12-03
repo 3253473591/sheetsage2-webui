@@ -11,7 +11,7 @@
  * - 三种模式：自动（默认）/ 按段落规整（消除实录微抖与碎片点）/ 锁定恒速（保秒数重排）。
  */
 import { computed, ref, watch } from 'vue'
-import { fetchExports, svpUrl } from '@/api'
+import { fetchExports, midiUrl, svpUrl } from '@/api'
 import { formatClock } from '@/format'
 import type { ExportOptions, TempoExportMode } from '@/types'
 
@@ -221,24 +221,39 @@ function applySuggestedConstant(): void {
   manualBpmInput.value = fmtBpm(suggested)
 }
 
-function download(): void {
-  if (!canDownload.value) return
+function currentTempoPrefs() {
+  return {
+    tempo_mode: tempoMode.value,
+    bpm_scale: tempoMode.value === 'constant' ? 1 : bpmScale.value,
+    manual_bpm: tempoMode.value === 'constant' ? parsedManualBpm.value : null,
+  }
+}
+
+function triggerDownload(url: string, filename: string): void {
   // 用隐藏的 <a> 触发：带 Content-Disposition，浏览器直接存盘、不跳页
   const link = document.createElement('a')
-  link.href = svpUrl(
-    props.jobId,
-    selected.value.map((part) => part.key),
-    {
-      tempo_mode: tempoMode.value,
-      bpm_scale: tempoMode.value === 'constant' ? 1 : bpmScale.value,
-      manual_bpm: tempoMode.value === 'constant' ? parsedManualBpm.value : null,
-    },
-  )
-  link.download = `${props.jobName || 'sheetsage2'}.svp`
+  link.href = url
+  link.download = filename
   document.body.appendChild(link)
   link.click()
   link.remove()
   emit('close')
+}
+
+function download(): void {
+  if (!canDownload.value) return
+  triggerDownload(
+    svpUrl(props.jobId, selected.value.map((part) => part.key), currentTempoPrefs()),
+    `${props.jobName || 'sheetsage2'}.svp`,
+  )
+}
+
+function downloadMidi(): void {
+  if (!canDownload.value) return
+  triggerDownload(
+    midiUrl(props.jobId, selected.value.map((part) => part.key), currentTempoPrefs()),
+    `${props.jobName || 'sheetsage2'}.mid`,
+  )
 }
 </script>
 
@@ -393,6 +408,14 @@ function download(): void {
             选中 {{ totalNotes }} 个音 / {{ totalTracks }} 轨 · SVP {{ data.svp.version }}
           </span>
           <button class="btn-secondary" @click="emit('close')">取消</button>
+          <button
+            class="btn-secondary"
+            :disabled="!canDownload"
+            title="导出小节线对齐的 MIDI（含真实拍号、弱起小节与速度表）"
+            @click="downloadMidi"
+          >
+            下载对齐 MIDI
+          </button>
           <button class="btn-primary" :disabled="!canDownload" @click="download">
             下载 SVP
           </button>

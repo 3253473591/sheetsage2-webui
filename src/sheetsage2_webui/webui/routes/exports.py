@@ -13,8 +13,8 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from ..batch_export import (KINDS, BatchExportError, ensure_svp, export_batch,
-                            load_export_prefs, normalize_parts,
+from ..batch_export import (KINDS, BatchExportError, ensure_midi, ensure_svp,
+                            export_batch, load_export_prefs, normalize_parts,
                             parse_scale_overrides, save_export_prefs)
 from ..job_files import is_internal, safe_name
 from ..job_models import Job
@@ -62,6 +62,9 @@ def build_router(deps: ApiDeps) -> APIRouter:
         if kind == "svp":
             return await svp_download(job, parts, tempo_mode=tempo_mode,
                                       bpm_scale=bpm_scale, manual_bpm=manual_bpm)
+        if kind == "midi":
+            return await midi_download(job, parts, tempo_mode=tempo_mode,
+                                       bpm_scale=bpm_scale, manual_bpm=manual_bpm)
         try:
             bundle = await run_in_threadpool(manager.bundle, job)
         except FileNotFoundError as exc:
@@ -90,6 +93,10 @@ def build_router(deps: ApiDeps) -> APIRouter:
                 "available": any(row["available"] for row in rows),
                 "version": SVP_VERSION,
                 "hint": "Synthesizer V Studio 工程：带变速与歌词，可直接打开",
+            },
+            "midi": {
+                "available": any(row["available"] for row in rows),
+                "hint": "小节线对齐的 MIDI：含真实拍号、弱起与速度表，适合 DAW / SynthV",
             },
         }
 
@@ -138,6 +145,50 @@ def build_router(deps: ApiDeps) -> APIRouter:
         name = f"{safe_name(job.name or 'sheetsage2')}.svp"
         return FileResponse(target, filename=name,
                             media_type="application/octet-stream",
+                            headers={"X-Artifact-Rev": str(job.artifacts_rev)})
+
+    async def midi_download(
+        job: Job,
+        parts: str,
+        *,
+        tempo_mode: str = "",
+        bpm_scale: float | None = None,
+        manual_bpm: float | None = None,
+    ) -> FileResponse:
+        try:
+            wanted = normalize_parts(parts)
+            explicit = bool(tempo_mode) or bpm_scale is not None or manual_bpm is not None
+            if explicit:
+                override = normalize_tempo_override(
+                    tempo_mode=tempo_mode or "auto",
+                    bpm_scale=1.0 if bpm_scale is None else bpm_scale,
+                    manual_bpm=manual_bpm,
+                )
+            else:
+                override = load_export_prefs(job)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            target, _stats = await run_in_threadpool(
+                ensure_midi, job, wanted,
+                tempo_mode=override["tempo_mode"],
+                bpm_scale=override["bpm_scale"],
+                manual_bpm=override["manual_bpm"],
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if explicit:
+            save_export_prefs(
+                job,
+                tempo_mode=override["tempo_mode"],
+                bpm_scale=override["bpm_scale"],
+                manual_bpm=override["manual_bpm"],
+            )
+        name = f"{safe_name(job.name or 'sheetsage2')}.mid"
+        return FileResponse(target, filename=name,
+                            media_type="audio/midi",
                             headers={"X-Artifact-Rev": str(job.artifacts_rev)})
 
     def _parse_job_ids(ids: str) -> list[str]:
@@ -245,7 +296,7 @@ def build_router(deps: ApiDeps) -> APIRouter:
         except SvpUnavailable as exc:                 # 没装 libresvip
             raise HTTPException(status_code=501, detail=str(exc)) from exc
 
-        label = "SVP" if kind == "svp" else "产物"
+        label = {"svp": "SVP", "midi": "MIDI"}.get(kind, "产物")
         name = f"批量-{label}-{time.strftime('%Y%m%d-%H%M')}.zip"
         return FileResponse(
             target, filename=name, media_type="application/zip",

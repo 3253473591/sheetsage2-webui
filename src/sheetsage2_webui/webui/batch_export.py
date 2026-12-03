@@ -25,11 +25,12 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .job_files import safe_name, scan_files
 from .job_models import Job
+from ..midi_export import build_midi, midi_cache_key, midi_export_path
 from ..svp import (DEFAULT_PARTS, SVP_PARTS, SVP_VERSION, build_svp, cache_key,
                    export_path, normalize_tempo_override)
 
-#: 批量下载的两种口径。
-KINDS: tuple[str, ...] = ("svp", "files")
+#: 批量下载的三种口径。
+KINDS: tuple[str, ...] = ("svp", "midi", "files")
 
 #: 清单文件名：放在 zip 根目录，用户解压第一眼就能看到。
 MANIFEST_NAME = "_manifest.json"
@@ -150,6 +151,41 @@ def ensure_svp(
     return target, stats
 
 
+def ensure_midi(
+    job: Job,
+    parts: Sequence[str],
+    *,
+    tempo_mode: str = "auto",
+    bpm_scale: float = 1.0,
+    manual_bpm: float | None = None,
+) -> tuple[Path, Mapping[str, Any] | None]:
+    """确保这个工程的小节线对齐 `.mid` 已生成，返回 `(路径, 统计)`。"""
+    override = normalize_tempo_override(
+        tempo_mode=tempo_mode, bpm_scale=bpm_scale, manual_bpm=manual_bpm,
+    )
+    key = midi_cache_key(
+        parts, rev=job.artifacts_rev,
+        tempo_mode=override["tempo_mode"],
+        bpm_scale=override["bpm_scale"],
+        manual_bpm=override["manual_bpm"],
+    )
+    target = midi_export_path(job.internal_dir, key)
+    stats_path = target.with_name(target.name + ".json")
+    if target.is_file():
+        return target, _read_stats(stats_path)
+    payload, stats = build_midi(
+        job.out_dir, parts=list(parts),
+        tempo_mode=override["tempo_mode"],
+        bpm_scale=override["bpm_scale"],
+        manual_bpm=override["manual_bpm"],
+    )
+    temp = target.with_name(target.name + ".part")
+    temp.write_bytes(payload)
+    temp.replace(target)
+    _write_stats(stats_path, stats)
+    return target, stats
+
+
 def export_batch(
     jobs: Sequence[Job],
     *,
@@ -196,6 +232,10 @@ def export_batch(
                         _add_svp(archive, job, name, parts, manifest,
                                  batch_mode=batch_mode,
                                  scale_override=overrides.get(job.id))
+                    elif kind == "midi":
+                        _add_midi(archive, job, name, parts, manifest,
+                                  batch_mode=batch_mode,
+                                  scale_override=overrides.get(job.id))
                     else:
                         _add_files(archive, job, name, manifest)
                 except (FileNotFoundError, ValueError) as exc:
@@ -284,6 +324,44 @@ def _add_svp(
             "language": stats.get("language"),
             "tempo_points": stats.get("tempo_points"),
             "tempo_summary": stats.get("tempo_summary"),
+        })
+    manifest["exported"].append(record)
+
+
+def _add_midi(
+    archive: zipfile.ZipFile,
+    job: Job,
+    name: str,
+    parts: Sequence[str],
+    manifest: dict[str, Any],
+    *,
+    batch_mode: str = "auto",
+    scale_override: float | None = None,
+) -> None:
+    tempo = _resolve_batch_job_tempo(job, batch_mode=batch_mode, scale_override=scale_override)
+    path, stats = ensure_midi(
+        job, parts,
+        tempo_mode=tempo["tempo_mode"],
+        bpm_scale=tempo["bpm_scale"],
+        manual_bpm=tempo["manual_bpm"],
+    )
+    entry = f"{name}.mid"
+    archive.write(path, entry)
+    record: dict[str, Any] = {
+        "id": job.id,
+        "name": job.name,
+        "file": entry,
+        "tempo_mode": tempo["tempo_mode"],
+        "bpm_scale": tempo["bpm_scale"],
+    }
+    if tempo["manual_bpm"] is not None:
+        record["manual_bpm"] = tempo["manual_bpm"]
+    if stats is not None:
+        record.update({
+            "notes": int(stats.get("notes") or 0),
+            "tracks": [track.get("title") for track in stats.get("tracks") or []],
+            "tempo_points": stats.get("tempo_points"),
+            "meter_points": stats.get("meter_points"),
         })
     manifest["exported"].append(record)
 

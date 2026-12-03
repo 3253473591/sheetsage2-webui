@@ -221,11 +221,20 @@ def from_playback(
     return timeline
 
 
-_COMMON_METERS = ((4, 4), (3, 4), (2, 4), (6, 8), (12, 8), (9, 8), (5, 4), (7, 8), (2, 2), (3, 8), (1, 8))
+_COMMON_METERS = (
+    (4, 4), (3, 4), (2, 4), (1, 4),
+    (6, 8), (12, 8), (9, 8), (5, 4), (7, 8), (5, 8), (3, 8), (1, 8),
+    (2, 2),
+)
 
 
 def _guess_meter(score_length: float) -> tuple[int, int] | None:
-    """由小节的全音符长度反推拍号（小节表本身不带拍号）。"""
+    """由小节的全音符长度反推拍号（小节表本身不带拍号）。
+
+    先匹配常见拍号（含 1/4、5/8 等常见弱起）；若仍未命中，则在分母 4/8/16 中
+    找最小分母的精确分数（例如 3/16、5/16 等短弱起），避免落回 4/4 导致弱起小节
+    的拍号与实际 tick 跨度不一致。
+    """
     if score_length <= 0:
         return None
     best, best_error = None, None
@@ -233,7 +242,13 @@ def _guess_meter(score_length: float) -> tuple[int, int] | None:
         error = abs(_meter_of(numerator, denominator) - score_length)
         if best_error is None or error < best_error:
             best, best_error = (numerator, denominator), error
-    return best if best_error is not None and best_error < 1e-6 else None
+    if best_error is not None and best_error < 1e-6:
+        return best
+    for denominator in (4, 8, 16):
+        numerator = round(score_length * denominator)
+        if 1 <= numerator <= 32 and abs(numerator / denominator - score_length) < 1e-6:
+            return (numerator, denominator)
+    return None
 
 
 def from_stored_measures(rows: Sequence[Mapping[str, Any]], *,

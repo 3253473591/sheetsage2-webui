@@ -223,6 +223,24 @@ export function bundleUrl(id: string): string {
   return `${BASE}/jobs/${encodeURIComponent(id)}/download`
 }
 
+function exportDownloadUrl(
+  kind: 'svp' | 'midi',
+  id: string,
+  parts: string[] = [],
+  tempo?: Partial<TempoExportPrefs>,
+): string {
+  const params = new URLSearchParams({ kind })
+  if (parts.length) params.set('parts', parts.join(','))
+  if (tempo?.tempo_mode) params.set('tempo_mode', tempo.tempo_mode)
+  if (tempo?.bpm_scale !== undefined && tempo.bpm_scale !== null) {
+    params.set('bpm_scale', String(tempo.bpm_scale))
+  }
+  if (tempo?.tempo_mode === 'constant' && tempo.manual_bpm !== undefined && tempo.manual_bpm !== null) {
+    params.set('manual_bpm', String(tempo.manual_bpm))
+  }
+  return `${BASE}/jobs/${encodeURIComponent(id)}/download?${params.toString()}`
+}
+
 /**
  * 导出 SVP（Synthesizer V Studio 工程，带变速与歌词）。
  * `parts` 是下载弹窗里勾的内容，默认只有人声（`vocal`）。
@@ -233,16 +251,18 @@ export function svpUrl(
   parts: string[] = [],
   tempo?: Partial<TempoExportPrefs>,
 ): string {
-  const params = new URLSearchParams({ kind: 'svp' })
-  if (parts.length) params.set('parts', parts.join(','))
-  if (tempo?.tempo_mode) params.set('tempo_mode', tempo.tempo_mode)
-  if (tempo?.bpm_scale !== undefined && tempo.bpm_scale !== null) {
-    params.set('bpm_scale', String(tempo.bpm_scale))
-  }
-  if (tempo?.tempo_mode === 'constant' && tempo.manual_bpm !== undefined && tempo.manual_bpm !== null) {
-    params.set('manual_bpm', String(tempo.manual_bpm))
-  }
-  return `${BASE}/jobs/${encodeURIComponent(id)}/download?${params.toString()}`
+  return exportDownloadUrl('svp', id, parts, tempo)
+}
+
+/**
+ * 导出小节线对齐的 MIDI（含真实拍号、弱起小节与速度表）。
+ */
+export function midiUrl(
+  id: string,
+  parts: string[] = [],
+  tempo?: Partial<TempoExportPrefs>,
+): string {
+  return exportDownloadUrl('midi', id, parts, tempo)
 }
 
 /** 下载弹窗的数据源：哪几组能导、各多少个音、会占几轨。 */
@@ -498,7 +518,7 @@ export function fetchBatchExportPreview(ids: string[]): Promise<BatchExportPrevi
 /** 批量下载地址：一次把多个工程打成 zip（`_manifest.json` 里记着跳过的那几首）。 */
 export function batchExportUrl(
   ids: string[],
-  kind: 'svp' | 'files' = 'svp',
+  kind: 'svp' | 'midi' | 'files' = 'svp',
   parts: string[] = [],
   options?: { tempo_mode?: 'auto' | 'segmented'; scale_overrides?: Record<string, number> },
 ): string {

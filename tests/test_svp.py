@@ -67,30 +67,24 @@ def test_tick_scale_is_four():
 
 
 def test_meter_list_only_keeps_the_change_points():
-    """拍号只写变化点：整首 4/4 一条就够，中途转拍号（3/4、6/8）必须保留。
-
-    逐小节抄进去的话，SynthV 会在**每个小节**上标一次 4/4（实测《光芒》45s 版 20 条全一样）。
-    """
+    """拍号只写变化点：前置虚拟 4/4 bar 0 给 libresvip 消费，真实弱起小节落在 bar_index=1。"""
     api = svp._require_libresvip()
     block = {"measures": [
-        {"numerator": 1, "denominator": 8, "is_pickup": True},   # 弱起 -> 前置小节
+        {"numerator": 1, "denominator": 8, "is_pickup": True},   # 弱起 -> bar_index=1 (SV index=0)
+        {"numerator": 4, "denominator": 4},                      # 主拍号 -> bar_index=2 (SV index=1)
         {"numerator": 4, "denominator": 4},
         {"numerator": 4, "denominator": 4},
-        {"numerator": 4, "denominator": 4},
-        {"numerator": 3, "denominator": 4},                      # 转拍号
+        {"numerator": 3, "denominator": 4},                      # 转拍号 -> bar_index=5 (SV index=4)
         {"numerator": 3, "denominator": 4},
-        {"numerator": 6, "denominator": 8},
+        {"numerator": 6, "denominator": 8},                      # 转拍号 -> bar_index=7 (SV index=6)
     ]}
     meters = svp._meter_list(block, api)
     assert [(meter.bar_index, meter.numerator, meter.denominator)
-            for meter in meters] == [(0, 1, 8), (1, 4, 4), (4, 3, 4), (6, 6, 8)]
+            for meter in meters] == [(0, 4, 4), (1, 1, 8), (2, 4, 4), (5, 3, 4), (7, 6, 8)]
 
 
 def test_tempo_list_writes_one_marker_for_a_constant_song():
-    """恒速曲只写一条速度：逐小节那张表只是同一个速度加网格抖动。
-
-    （否则 SynthV 会在每个小节上都标一次 125；实测《光芒》45s 版：文件里 20 条。）
-    """
+    """恒速曲只写一条速度（含 LIBRESVIP_PREROLL_TICKS 补偿，dump 后落在 SV position=0）。"""
     api = svp._require_libresvip()
     block = {
         "tempo_map": [{"tick": 0, "bpm": 125.0}],
@@ -102,11 +96,11 @@ def test_tempo_list_writes_one_marker_for_a_constant_song():
         ],
     }
     tempos = svp._tempo_list(block, api)
-    assert [(tempo.position, tempo.bpm) for tempo in tempos] == [(0, 125.0)]
+    assert [(tempo.position, tempo.bpm) for tempo in tempos] == [(svp.LIBRESVIP_PREROLL_TICKS, 125.0)]
 
 
 def test_tempo_list_keeps_changes_and_collapses_repeats():
-    """变速曲保留真的转速度点；相邻数值一样的点折叠掉（跟拍号一个道理）。"""
+    """变速曲保留真的转速度点；相邻数值一样的点折叠掉（位置均含 preroll 补偿）。"""
     api = svp._require_libresvip()
     block = {
         "tempo_map": [{"tick": 0, "bpm": 120.0}, {"tick": 15360, "bpm": 90.0}],
@@ -119,9 +113,10 @@ def test_tempo_list_keeps_changes_and_collapses_repeats():
         ],
     }
     tempos = svp._tempo_list(block, api)
+    p = svp.LIBRESVIP_PREROLL_TICKS
     assert [(tempo.position, tempo.bpm) for tempo in tempos] == \
-        [(svp.to_sv_tick(0), 120.0), (svp.to_sv_tick(15360), 90.0),
-         (svp.to_sv_tick(30720), 60.0)]
+        [(p + svp.to_sv_tick(0), 120.0), (p + svp.to_sv_tick(15360), 90.0),
+         (p + svp.to_sv_tick(30720), 60.0)]
 
 
 def test_tick_conversion_keeps_touching_notes_touching():
@@ -300,14 +295,15 @@ def test_build_svp_round_trips_notes_tempo_and_lyrics(out_dir: Path):
 
     payload, _stats = svp.build_svp(out_dir, parts=("vocal", "instrumental"))
 
-    # ① 文件里的速度轴：弱起那一小节的 tempo 被丢掉（它是 SV 的前置小节），
-    #    第一个完整小节的 120 BPM 落在位置 0，第二个小节的 140 BPM 落在正确的音乐位置。
+    # ① 文件里的速度轴：弱起（0..240）与第 1 完整小节（240..2160）同为 120 BPM（合并为 position=0），
+    #    第 2 完整小节（tick 8640 → SV 2160）的 140 BPM 落在精确的 2160 * TICK_RATE。
     raw = json.loads(payload.rstrip(b"\x00").decode("utf-8"))
     tempos = [(item["position"], item["bpm"]) for item in raw["time"]["tempo"]]
-    assert tempos == [(0, 120.0), (1920 * TICK_RATE, 140.0)]
-    # 拍号：文件里的第 0 条就是我们的第一个**完整**小节；**整首同拍号只写一条**
+    assert tempos == [(0, 120.0), (2160 * TICK_RATE, 140.0)]
+    # 拍号：保留真实弱起小节为 SV index=0（1/8，长度 240 SV tick），主段 4/4 从 index=1（240 SV tick）起，
+    # 与首音 start_pos=240 严格对齐（不再把弱起吃掉导致全曲强弱拍错位）。
     assert [(item["index"], item["numerator"], item["denominator"])
-            for item in raw["time"]["meter"]] == [(0, 4, 4)]
+            for item in raw["time"]["meter"]] == [(0, 1, 8), (1, 4, 4)]
 
     # ② 音符 / 歌词：读回来逐项比（实测位置零漂移）
     target = out_dir / "roundtrip.svp"
@@ -357,8 +353,8 @@ def test_build_svp_double_scale_preserves_variable_tempo_and_doubles_notes(out_d
 
     raw = json.loads(payload.rstrip(b"\x00").decode("utf-8"))
     tempos = [(item["position"], item["bpm"]) for item in raw["time"]["tempo"]]
-    # bar 1 起点仍为 0，bar 2 速度变化点距离翻倍（1920 -> 3840），速度翻倍（120->240, 140->280）
-    assert tempos == [(0, 240.0), (3840 * TICK_RATE, 280.0)]
+    # 弱起占 240 SV tick，bar 1 起点为 240，bar 2 距离翻倍（240 + 1920*2 = 4080），速度翻倍（120->240, 140->280）
+    assert tempos == [(0, 240.0), (4080 * TICK_RATE, 280.0)]
 
     target = out_dir / "double.svp"
     target.write_bytes(payload)

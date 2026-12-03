@@ -37,7 +37,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from .timeline import Timeline, from_stored_measures
+from .timeline import Timeline, WHOLE_TICKS, _guess_meter, from_stored_measures
 
 #: 我们能导出的三组内容（顺序就是界面上勾选框的顺序）。
 SVP_PARTS: tuple[str, ...] = ("vocal", "instrumental", "chords")
@@ -49,7 +49,13 @@ SVP_VERSION = "1.9"
 #: 2 = 拍号只写变化点（之前是逐小节抄，SynthV 会在每个小节上面都标一次拍号）。
 #: 3 = 速度：恒速曲只写一条，变速曲折叠相同的相邻点（之前同样逐小节抄）。
 #: 4 = 音符换算改成"起点/终点各自换算 + 同轨不叠音"（之前分开 round 会叠 1 tick）。
-EXPORT_REVISION = 6
+#: 7 = 修复弱起小节错位：前置虚拟 bar 0 给 libresvip 消费，保留真实弱起小节为 SV bar 1，
+#:     避免 libresvip 丢弃 bar 0 却不平移音符导致强弱拍整体错位。
+EXPORT_REVISION = 7
+#: libresvip `SynthVGenerator` 会跳过 `time_signature_list[0]` 并把所有速度点前移
+#: `first_bar_tick`，但**不会**平移音符。前置一个 4/4 虚拟 bar 0（1920 SV tick），
+#: 让 libresvip 消费这个虚拟小节，我们的真实小节（含弱起）和音符就能逐 tick 对齐。
+LIBRESVIP_PREROLL_TICKS = 1920
 #: 折叠速度点时，"两个 BPM 算同一个速度"的相对容差（1%，压过网格抖动且安全低于《巴拉莱卡》2.5% 真实变速）。
 TEMPO_MERGE_TOLERANCE = 0.01
 #: 导出速度模式：auto（默认，恒速1条/变速逐小节折叠）、segmented（按段落合并）、constant（锁定单一恒速）。
@@ -517,35 +523,64 @@ def sv_language(language: str) -> str:
 
 
 # --------------------------------------------------------------------- 编码
+def effective_measure_meter(row: Mapping[str, Any], *, default: tuple[int, int] = (4, 4)) -> tuple[int, int]:
+    """返回小节的有效 `(numerator, denominator)`。
+
+    老工程里 `_COMMON_METERS` 缺 `(1, 4)` / `(5, 8)` 等常见弱起，导致 `is_pickup=True`
+    且 `tick_end=1920`（1/4 拍）的小节被写成了 `4/4`。若存下来的拍号与实际 tick 跨度不符，
+    直接按 `ticks / WHOLE_TICKS` 重新反推，老工程无需重跑扒谱即可正确导出。
+    """
+    numerator = int(row.get("numerator") or default[0])
+    denominator = int(row.get("denominator") or default[1])
+    if bool(row.get("is_pickup")):
+        t0 = row.get("tick_start")
+        t1 = row.get("tick_end")
+        if t0 is not None and t1 is not None:
+            span = int(t1) - int(t0)
+            expected = round((numerator / denominator) * WHOLE_TICKS) if denominator > 0 else 0
+            if span > 0 and abs(span - expected) > 1:
+                guessed = _guess_meter(span / WHOLE_TICKS)
+                if guessed is not None:
+                    return guessed
+    return numerator, denominator
+
+
 def _meter_list(timeline_block: Mapping[str, Any], api: Mapping[str, Any], *,
                 bpm_scale: float = 1.0, tempo_mode: str = "auto") -> list[Any]:
-    """拍号：第 0 条是**前置小节**（bar 0），真正的小节从 bar_index=1 起。
+    """拍号：前置一个虚拟 4/4 `bar_index=0` 给 libresvip 消费，真实小节从 `bar_index=1` 起。
 
-    我们的第一小节（弱起）就是那个 bar 0；它的长度由 `bar_length()` 决定
-    `first_bar_tick`，正好等于弱起长度。
+    为什么必须前置虚拟 bar 0：
+    `libresvip.plugins.svp.synthv_generator.SynthVGenerator` 会用 `skip_beat_list(..., 1)`
+    直接丢掉 `time_signature_list[0]` 并把其余 `bar_index` 整体 −1，同时把速度表前移
+    `first_bar_tick`，但 `generate_note` **不会**平移音符。此前把弱起小节放在 `bar_index=0`
+    导致弱起小节被吃掉、全曲所有音符相对小节线右移整个弱起长度（弱拍起音落到强拍）。
+    前置虚拟 4/4（1920 SV tick）后，真实弱起小节落在 SV `index=0`（第 1 小节），
+    主拍号落在 SV `index=1`（第 2 小节），小节线与音符逐 tick 对齐。
 
     **只写变化点，不是每个小节一条。** SVP 的 `time.meter` 是"从这里开始用这个拍号"，
-    一直生效到下一条为止，所以整首 4/4 只需要一条。我们的 `timeline.measures` 是逐小节的
-    （那才是秒 ↔ tick 的真源），照抄进去就会让 SynthV 在**每个小节上面都标一次 4/4**
-    （实测《光芒》45s 版：21 条 → 文件里 20 条一模一样的 4/4），既糊住标尺又挡住改拍号。
+    一直生效到下一条为止，所以整首 4/4 只需要一条。
     """
     measures = timeline_block.get("measures") or []
     TimeSignature = api["TimeSignature"]
     first = measures[0]
-    meters = [TimeSignature(bar_index=0,
-                            numerator=int(first.get("numerator") or 1),
-                            denominator=int(first.get("denominator") or 8))]
-    last = (meters[0].numerator, meters[0].denominator)
+    first_num, first_den = effective_measure_meter(first, default=(1, 8))
+    # bar_index=0：虚拟 4/4 前置小节（1920 SV tick），会被 SynthVGenerator.skip_beat_list 消费掉
+    meters = [
+        TimeSignature(bar_index=0, numerator=4, denominator=4),
+        TimeSignature(bar_index=1, numerator=first_num, denominator=first_den),
+    ]
+    last = (first_num, first_den)
     for index, row in enumerate(measures[1:], start=1):
-        numerator = int(row.get("numerator") or 4)
-        denominator = int(row.get("denominator") or 4)
+        numerator, denominator = effective_measure_meter(row, default=(4, 4))
         if (numerator, denominator) == last:            # 和上一条一样 -> 不是变化点
             continue
         # 若在 auto/segmented 下做了整体倍速/半速，bar 1 之后的转拍号小节号同步缩放
         if tempo_mode != "constant" and abs(bpm_scale - 1.0) > 1e-6 and index > 1:
-            bar_idx = max(1, 1 + round((index - 1) * bpm_scale))
+            sv_bar_idx = max(1, 1 + round((index - 1) * bpm_scale))
         else:
-            bar_idx = index
+            sv_bar_idx = index
+        # +1 偏移：对应前置虚拟 bar 0，skip_beat_list 后还原为 sv_bar_idx
+        bar_idx = sv_bar_idx + 1
         if meters and meters[-1].bar_index == bar_idx:
             meters[-1] = TimeSignature(bar_index=bar_idx,
                                        numerator=numerator, denominator=denominator)
@@ -565,7 +600,7 @@ def _tempo_list(
     manual_bpm: float | None = None,
     scale_our_tick: Any = None,
 ) -> list[Any]:
-    """速度：位置用我们的 tick ÷4。
+    """速度：位置用我们的 tick ÷4，再加 `LIBRESVIP_PREROLL_TICKS`（1920）补偿虚拟 bar 0。
 
     - `auto`（默认）：恒速曲只写一条；变速曲保留逐小节精确表并折叠相邻近似点。
     - `segmented`：按段落 `tempo_map` 写入（《巴拉莱卡》10→2 点、《皮囊》109→3 点）。
@@ -577,8 +612,7 @@ def _tempo_list(
     tempo_map = timeline_block.get("tempo_map") or []
 
     if tempo_mode == "constant" and manual_bpm is not None:
-        anchor_tick, _ = _first_bar_anchor(measures)
-        return [SongTempo(position=to_sv_tick(anchor_tick), bpm=round(float(manual_bpm), 4))]
+        return [SongTempo(position=LIBRESVIP_PREROLL_TICKS, bpm=round(float(manual_bpm), 4))]
 
     def map_pos(our_tick: float) -> int:
         if scale_our_tick is not None:
@@ -591,7 +625,7 @@ def _tempo_list(
         first = tempo_map[0]
         bpm = float(first.get("bpm") or 0.0)
         if bpm > 0:
-            pairs = [(int(first.get("tick") or 0), round(bpm, 4))]
+            pairs = [(0, round(bpm, 4))]
         else:
             pairs = _collapsed_measure_tempos(measures)
     else:
@@ -599,8 +633,11 @@ def _tempo_list(
 
     out: list[Any] = []
     seen: set[int] = set()
-    for tick, bpm in pairs:
-        pos = map_pos(tick)
+    for idx, (tick, bpm) in enumerate(pairs):
+        # 第一条速度必须落在 SV position=0（即含 preroll 的 LIBRESVIP_PREROLL_TICKS），
+        # 避免弱起小节缺少速度点而落回默认 120 BPM。
+        sv_pos = 0 if idx == 0 else map_pos(tick)
+        pos = LIBRESVIP_PREROLL_TICKS + sv_pos
         if pos in seen:
             continue
         seen.add(pos)
