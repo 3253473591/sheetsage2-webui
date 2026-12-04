@@ -77,6 +77,36 @@ def test_bootstrap_dry_run_never_downloads(tmp_path, monkeypatch, capsys):
         assert item["name"] in printed
 
 
+def test_bootstrap_pip_uses_mirror_only_with_timeout_and_retries(tmp_path, monkeypatch):
+    """`step_torch` / `step_pip` 只走国内镜像且显式放宽超时重试，避免回退到 files.pythonhosted.org 超时。"""
+    tool = _load_bootstrap_tool()
+    monkeypatch.setattr(tool, "WHEELS", tmp_path / "wheels")
+    monkeypatch.setattr(tool, "download", lambda _url, target, **_kw: target)
+
+    commands: list[list[str]] = []
+
+    def fake_run(command, *, dry_run=False):
+        commands.append([str(part) for part in command])
+        return 0
+
+    monkeypatch.setattr(tool, "run", fake_run)
+    manifest = json.loads((PROJECT_ROOT / "downloads.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(tool, "venv_imports", lambda _name: False)
+    tool.step_torch(manifest, dry_run=False)
+
+    monkeypatch.setattr(tool, "venv_imports", lambda name: name == "torch")
+    tool.step_pip(manifest, dry_run=False)
+
+    assert len(commands) == 2
+    for cmd in commands:
+        assert "--extra-index-url" not in cmd
+        assert "--index-url" in cmd
+        assert "--timeout" in cmd
+        assert "--retries" in cmd
+        assert "--no-cache-dir" in cmd
+
+
 # --------------------------------------------------------------------- ffmpeg
 def test_bundled_ffmpeg_is_preferred_over_path(tmp_path, monkeypatch):
     """包里的 ffmpeg 要压过 PATH 上的——同好机器上装没装别的 ffmpeg 都不该影响。"""

@@ -141,7 +141,9 @@ def prepare(*, source: Path, target: Path, fresh: bool, dry_run: bool) -> None:
         say("    正在装项目依赖（几分钟，pip 的输出会一直滚）…")
         code = subprocess.call([str(venv_python(target)), "-m", "pip", "install",
                                 "-e", ".[web,svp]", "transformers==4.57.6", "qwen-asr",
-                                "--index-url", MIRROR, "--no-cache-dir"])
+                                "--index-url", MIRROR,
+                                "--timeout", "120", "--retries", "5",
+                                "--no-cache-dir"])
         if code:
             raise SystemExit("    [x] 依赖装失败：先跑一次 01_install.bat 把环境弄好，"
                              "或者检查网络后重试")

@@ -184,9 +184,12 @@ def step_torch(manifest: dict, *, dry_run: bool) -> None:
         local.append(download(item["url"], WHEELS / item["name"], sha256=item["sha256"],
                               size=item.get("bytes"), label=item["name"], progress=True))
     say("    装进 .venv（pip 自己会打进度）…")
+    # 不传 --extra-index-url https://pypi.org/simple：pip 对 extra-index-url 是并列查询而非兜底，
+    # 只要官方源有依赖比清华镜像新一个小版本，就会直连 files.pythonhosted.org 导致国内用户读超时。
     code = run([VENV_PYTHON, "-m", "pip", "install", *local,
                 "--index-url", manifest["pypi"]["index_url"],
-                "--extra-index-url", manifest["pypi"]["extra_index_url"],
+                "--timeout", "120",
+                "--retries", "5",
                 "--no-cache-dir"],
                dry_run=dry_run)
     if code and not dry_run:
@@ -208,6 +211,8 @@ def step_pip(manifest: dict, *, dry_run: bool) -> None:
     command = [VENV_PYTHON, "-m", "pip", "install", "-e", ".[web,svp]",
                *manifest["pypi"]["packages"],
                "--index-url", manifest["pypi"]["index_url"],
+               "--timeout", "120",
+               "--retries", "5",
                "--no-cache-dir"]
     # 版本钉死在 constraints 里：qwen-asr 会不设上限地带进 gradio / flask / librosa，而 gradio
     # 又给 fastapi / starlette / pydantic 划了范围——不钉的话，每天装出来的都是另一套版本。
