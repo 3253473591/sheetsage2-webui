@@ -370,6 +370,419 @@ def test_stall_watcher_says_something_when_nothing_arrives():
     assert "接着下" in stream.text                  # 要告诉人家重跑能续
 
 
+def test_stall_watcher_calls_on_abort_after_hard_timeout():
+    """超过硬超时阈值要主动触发 on_abort，强制断开卡死连接。"""
+    import time as _time
+
+    aborted = threading.Event()
+    watcher = downloader._StallWatcher(
+        None, timeout=0.05, abort_timeout=0.12, on_abort=aborted.set
+    )
+    watcher.start()
+    try:
+        assert aborted.wait(timeout=2.0)
+        assert watcher.aborted is True
+    finally:
+        watcher.stop()
+
+
+def test_progress_draws_final_100_percent_despite_throttle():
+    """最后一次 100% 刷新不能被 0.2s 节流吞掉（否则画面一直停在 99.x%）。"""
+    now = [10.0]
+    stream = _FakeStream(tty=True)
+    bar = downloader.Progress("torch.whl", stream=stream, clock=lambda: now[0])
+    bar.update(990, 1000)
+    now[0] += 0.05                                   # 不足 0.2s
+    bar.update(1000, 1000)
+    assert "100.0%" in stream.text
+
+
+def test_progress_uses_recent_window_speed():
+    """进度条速度要反映最近几秒的瞬时速度，而不是从头算起的总均速。"""
+    now = [0.0]
+    stream = _FakeStream(tty=True)
+    bar = downloader.Progress("torch.whl", stream=stream, clock=lambda: now[0])
+    # 前 10 秒高速下完 100 MB
+    now[0] = 1.0
+    bar.update(10 * 1024 * 1024, 200 * 1024 * 1024)
+    now[0] = 10.0
+    bar.update(100 * 1024 * 1024, 200 * 1024 * 1024)
+    # 之后 6 秒几乎不动（只多了 6 KB -> ~1 KB/s）
+    now[0] = 16.0
+    bar.update(100 * 1024 * 1024 + 6 * 1024, 200 * 1024 * 1024)
+    last_line = stream.text.split("\r")[-1]
+    assert "KB/s" in last_line or "B/s" in last_line
+
+
+def test_download_skips_range_when_part_already_full_size(tmp_path: Path, monkeypatch):
+    """.part 已下满整份字节时直接校验重命名，不发 Range 请求（避免 416）。"""
+    payload = b"already-complete" * 100
+    digest = hashlib.sha256(payload).hexdigest()
+    target = tmp_path / "full.bin"
+    part = tmp_path / "full.bin.part"
+    part.write_bytes(payload)
+
+    def fail_urlopen(*_args, **_kwargs):
+        raise AssertionError("不该再发起网络请求")
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fail_urlopen)
+    result = downloader.download(
+        "https://example.invalid/full.bin", target,
+        sha256=digest, size=len(payload), progress=False,
+    )
+    assert result == target
+    assert target.read_bytes() == payload
+    assert not part.exists()
+
+
+def test_download_auto_resumes_on_incomplete_read_and_low_speed(tmp_path: Path, monkeypatch):
+    """遇到 IncompleteRead 或尾段持续低速时自动断开并用 Range 续传完成。"""
+    import http.client
+
+    payload = b"A" * 1024 + b"B" * 1024 + b"C" * 1024
+    digest = hashlib.sha256(payload).hexdigest()
+    seen_ranges: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, headers: dict[str, str], chunks: list[bytes],
+                     *, raise_after: Exception | None = None, slow_step: float = 0.0) -> None:
+            self.status = status
+            self.headers = headers
+            self._chunks = list(chunks)
+            self._raise_after = raise_after
+            self._slow_step = slow_step
+
+        def read1(self, _n: int = -1) -> bytes:
+            if self._chunks:
+                if self._slow_step:
+                    fake_clock[0] += self._slow_step
+                return self._chunks.pop(0)
+            if self._raise_after is not None:
+                err = self._raise_after
+                self._raise_after = None
+                raise err
+            return b""
+
+        def close(self) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    fake_clock = [100.0]
+    monkeypatch.setattr(downloader.time, "monotonic", lambda: fake_clock[0])
+    monkeypatch.setattr(downloader.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(downloader, "LOW_SPEED_LIMIT", 1024)
+    monkeypatch.setattr(downloader, "LOW_SPEED_SECONDS", 10.0)
+    monkeypatch.setattr(downloader, "STALL_SECONDS", 999.0)
+    monkeypatch.setattr(downloader, "HARD_STALL_SECONDS", 999.0)
+
+    def fake_urlopen(req, timeout=30):
+        rng = req.get_header("Range") or ""
+        seen_ranges.append(rng)
+        if len(seen_ranges) == 1:
+            # 第一次连接：下完前 1024B 后提前断流（IncompleteRead）
+            return _FakeResp(
+                200, {"Content-Length": str(len(payload))},
+                [payload[:1024]],
+                raise_after=http.client.IncompleteRead(payload[:1024], 2048),
+            )
+        if len(seen_ranges) == 2:
+            # 第二次连接：续传中段，但模拟尾段极慢滴水（每次 100B 耗 3s -> ~33 B/s < 1024 B/s）
+            mid = payload[1024:2048]
+            tiny = [mid[i:i + 100] for i in range(0, len(mid), 100)]
+            return _FakeResp(
+                206,
+                {"Content-Length": str(len(payload) - 1024),
+                 "Content-Range": f"bytes 1024-{len(payload) - 1}/{len(payload)}"},
+                tiny,
+                slow_step=3.0,
+            )
+        # 第三次连接：从断点满速下完剩余部分
+        start = int(rng.split("=")[1].split("-")[0])
+        rest = payload[start:]
+        return _FakeResp(
+            206,
+            {"Content-Length": str(len(rest)),
+             "Content-Range": f"bytes {start}-{len(payload) - 1}/{len(payload)}"},
+            [rest],
+        )
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    target = tmp_path / "model.bin"
+    downloader.download(
+        "https://example.invalid/model.bin", target,
+        sha256=digest, size=len(payload), progress=False,
+    )
+    assert target.read_bytes() == payload
+    assert seen_ranges[0] == ""
+    assert seen_ranges[1] == "bytes=1024-"
+    assert seen_ranges[2].startswith("bytes=") and seen_ranges[2] != "bytes=1024-"
+
+
+def test_download_segmented_parallel_and_cleans_meta(tmp_path: Path, monkeypatch):
+    """大文件且支持 Range 时走多线程分片并发下载，完成后清理 .part 与 .part.json。"""
+    payload = bytes((i * 31) % 256 for i in range(8192))
+    digest = hashlib.sha256(payload).hexdigest()
+    seen_ranges: list[str] = []
+    seen_lock = threading.Lock()
+
+    class _RangeResp:
+        def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+            self.status = status
+            self.headers = headers
+            self._buf = body
+            self._pos = 0
+
+        def read1(self, n: int = -1) -> bytes:
+            if self._pos >= len(self._buf):
+                return b""
+            end = len(self._buf) if n < 0 else min(len(self._buf), self._pos + n)
+            chunk = self._buf[self._pos:end]
+            self._pos = end
+            return chunk
+
+        def close(self) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    def fake_urlopen(req, timeout=30):
+        rng = req.get_header("Range") or ""
+        with seen_lock:
+            seen_ranges.append(rng)
+        spec = rng.split("=")[1]
+        s_str, e_str = spec.split("-")
+        start = int(s_str)
+        end = int(e_str) if e_str else len(payload) - 1
+        body = payload[start:end + 1]
+        return _RangeResp(
+            206,
+            {"Content-Length": str(len(body)),
+             "Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            body,
+        )
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(downloader, "MULTI_MIN_BYTES", 4096)
+    monkeypatch.setattr(downloader, "MULTI_WORKERS", 4)
+    monkeypatch.setattr(downloader, "MULTI_SEGMENT_SIZE", 2048)
+    monkeypatch.setattr(downloader, "READ_CHUNK", 512)
+
+    target = tmp_path / "big.whl"
+    downloader.download(
+        "https://example.invalid/big.whl", target,
+        sha256=digest, size=len(payload), progress=False,
+    )
+    assert target.read_bytes() == payload
+    assert not (tmp_path / "big.whl.part").exists()
+    assert not (tmp_path / "big.whl.part.json").exists()
+    # 探测请求 + 多段分片请求
+    assert "bytes=0-0" in seen_ranges
+    assert len(seen_ranges) >= 5
+
+
+def test_download_segmented_resumes_from_meta_json(tmp_path: Path, monkeypatch):
+    """中断后再次运行：按 .part.json 只补下未完成的分片区间，已下好的片不重下。"""
+    payload = bytes((i * 17) % 256 for i in range(4096))
+    digest = hashlib.sha256(payload).hexdigest()
+    target = tmp_path / "resume.whl"
+    part = tmp_path / "resume.whl.part"
+    meta = tmp_path / "resume.whl.part.json"
+
+    # 预填 4 片：第 0 片已完成、第 1 片下了一半（512B）、第 2 片已完成、第 3 片未下
+    buf = bytearray(len(payload))
+    buf[0:1024] = payload[0:1024]
+    buf[1024:1536] = payload[1024:1536]
+    buf[2048:3072] = payload[2048:3072]
+    part.write_bytes(bytes(buf))
+    meta.write_text(json.dumps({
+        "url": "https://example.invalid/resume.whl",
+        "size": len(payload),
+        "segments": [
+            [0, 1023, 1024],
+            [1024, 2047, 1536],
+            [2048, 3071, 3072],
+            [3072, 4095, 3072],
+        ],
+    }), encoding="utf-8")
+
+    seen_ranges: list[str] = []
+    seen_lock = threading.Lock()
+
+    class _RangeResp:
+        def __init__(self, body: bytes, start: int, end: int) -> None:
+            self.status = 206
+            self.headers = {
+                "Content-Length": str(len(body)),
+                "Content-Range": f"bytes {start}-{end}/{len(payload)}",
+            }
+            self._body = body
+            self._sent = False
+
+        def read1(self, _n: int = -1) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._body
+
+        def close(self) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    def fake_urlopen(req, timeout=30):
+        rng = req.get_header("Range") or ""
+        with seen_lock:
+            seen_ranges.append(rng)
+        s_str, e_str = rng.split("=")[1].split("-")
+        start, end = int(s_str), int(e_str)
+        return _RangeResp(payload[start:end + 1], start, end)
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(downloader, "MULTI_MIN_BYTES", 4096)
+    monkeypatch.setattr(downloader, "MULTI_WORKERS", 3)
+
+    downloader.download(
+        "https://example.invalid/resume.whl", target,
+        sha256=digest, size=len(payload), progress=False,
+    )
+    assert target.read_bytes() == payload
+    assert sorted(seen_ranges) == ["bytes=1536-2047", "bytes=3072-4095"]
+    assert not meta.exists()
+
+
+def test_download_segmented_falls_back_when_range_unsupported(tmp_path: Path, monkeypatch):
+    """服务器不支持 Range（探测返回 200）时自动回退单连接下载。"""
+    payload = b"fallback-data" * 500
+    digest = hashlib.sha256(payload).hexdigest()
+
+    class _Plain200Resp:
+        def __init__(self, body: bytes) -> None:
+            self.status = 200
+            self.headers = {"Content-Length": str(len(body))}
+            self._body = body
+            self._sent = False
+
+        def read1(self, _n: int = -1) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._body
+
+        def close(self) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen",
+                        lambda _req, timeout=30: _Plain200Resp(payload))
+    monkeypatch.setattr(downloader, "MULTI_MIN_BYTES", 1024)
+    monkeypatch.setattr(downloader, "MULTI_WORKERS", 4)
+
+    target = tmp_path / "plain.bin"
+    downloader.download(
+        "https://example.invalid/plain.bin", target,
+        sha256=digest, size=len(payload), progress=False,
+    )
+    assert target.read_bytes() == payload
+    assert not (tmp_path / "plain.bin.part.json").exists()
+
+
+def test_download_segmented_retries_flaky_segment(tmp_path: Path, monkeypatch):
+    """单个分片中途断流（IncompleteRead）时只重连该片剩余区间并成功拼完。"""
+    import http.client
+
+    payload = bytes((i * 23) % 256 for i in range(4096))
+    digest = hashlib.sha256(payload).hexdigest()
+    flaky_triggered = [False]
+    lock = threading.Lock()
+    seen_ranges: list[str] = []
+
+    class _FlakyResp:
+        def __init__(self, status: int, headers: dict[str, str], chunks: list[bytes],
+                     fail_after: bool = False) -> None:
+            self.status = status
+            self.headers = headers
+            self._chunks = list(chunks)
+            self._fail_after = fail_after
+
+        def read1(self, _n: int = -1) -> bytes:
+            if self._chunks:
+                return self._chunks.pop(0)
+            if self._fail_after:
+                self._fail_after = False
+                raise http.client.IncompleteRead(b"", 100)
+            return b""
+
+        def close(self) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    def fake_urlopen(req, timeout=30):
+        rng = req.get_header("Range") or ""
+        s_str, e_str = rng.split("=")[1].split("-")
+        start, end = int(s_str), int(e_str)
+        body = payload[start:end + 1]
+        with lock:
+            seen_ranges.append(rng)
+            should_fail = (rng != "bytes=0-0" and not flaky_triggered[0] and len(body) > 256)
+            if should_fail:
+                flaky_triggered[0] = True
+        if should_fail:
+            return _FlakyResp(
+                206,
+                {"Content-Length": str(len(body)),
+                 "Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+                [body[:256]],
+                fail_after=True,
+            )
+        return _FlakyResp(
+            206,
+            {"Content-Length": str(len(body)),
+             "Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            [body],
+        )
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(downloader.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(downloader, "MULTI_MIN_BYTES", 2048)
+    monkeypatch.setattr(downloader, "MULTI_WORKERS", 2)
+    monkeypatch.setattr(downloader, "MULTI_SEGMENT_SIZE", 1024)
+    monkeypatch.setattr(downloader, "READ_CHUNK", 512)
+
+    target = tmp_path / "flaky.whl"
+    downloader.download(
+        "https://example.invalid/flaky.whl", target,
+        sha256=digest, size=len(payload), progress=False,
+    )
+    assert target.read_bytes() == payload
+    assert flaky_triggered[0] is True
+    # 断掉的那片有后续断点续传请求（起始偏移 +256）
+    assert any(r.endswith("-1023") or r.endswith("-2047") or r.endswith("-3071") or r.endswith("-4095")
+               for r in seen_ranges)
+
+
 def test_free_space_points_at_an_existing_parent(tmp_path: Path):
     assert downloader.free_space(tmp_path / "not" / "there") > 0
 

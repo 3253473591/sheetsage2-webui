@@ -128,6 +128,7 @@ def parse_lrc(text: str) -> list[LyricLine]:
     - 制作名单（词/曲/编曲……开头）；
     - 标题行（开头一秒内、带 ` - ` 或 `/` 的那一行，如 `将军行 - 忘川风华录/苍穹`）。
     """
+    text = html.unescape(text)
     rows: list[LyricLine] = []
     for match in _LRC_TIME.finditer(text):
         when = int(match.group(1)) * 60 + float(match.group(2))

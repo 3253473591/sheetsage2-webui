@@ -55,14 +55,6 @@ PARAM_SPECS: dict[str, list[dict[str, Any]]] = {
         # `param_choices`）；原型是标签按钮，这里保留本项目的**下拉框**。
         {"key": "language", "label": "语言", "default": "", "widget": "select",
          "options": []},
-        # 仅当语言选韩语时前端展开：默认 40M TIFA（纯 Python korean-en 映射），
-        # 保留 1.75GB Qwen 对齐器作可选兜底。
-        {"key": "ko_aligner", "label": "韩语对齐", "default": "tifa",
-         "when": {"key": "language", "values": ["Korean"]},
-         "options": [
-             {"value": "tifa", "label": "TIFA（默认）"},
-             {"value": "qwen", "label": "Qwen（可选）"},
-         ]},
         # 歌词源 LRC/TXT：给了就跳过语音识别，官方词直接对齐（见 asr.LyricLine）。
         # 输入交互由前端 LyricsSource 组件接管（拖文件/粘贴），这里只提供值的行位，
         # 让"改了歌词源 → 歌词结果作废"的口径与其他参数一致。

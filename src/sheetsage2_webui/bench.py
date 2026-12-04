@@ -105,13 +105,37 @@ def read_svp_notes(path: Path) -> list[Note]:
         t0, b0 = tempos[-1]
         return sec + (tick - t0) * 60 / (b0 * 480)
 
-    track = next((item for item in data.get("tracks") or []
-                  if (item.get("mainGroup") or {}).get("notes")), None)
-    if track is None:
+    library = {
+        str(grp.get("uuid") or ""): grp.get("notes") or []
+        for grp in data.get("library") or []
+        if grp.get("uuid")
+    }
+
+    def _track_raw_notes(track: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+        raw: list[tuple[int, dict[str, Any]]] = [
+            (int(n["onset"]), n)
+            for n in (track.get("mainGroup") or {}).get("notes") or []
+        ]
+        for ref in track.get("groups") or []:
+            if ref.get("mute"):
+                continue
+            gid = str(ref.get("groupID") or "")
+            offset = int(ref.get("blickOffset") or 0)
+            for n in library.get(gid, ()):
+                raw.append((int(n["onset"]) + offset, n))
+        return raw
+
+    picked: list[tuple[int, dict[str, Any]]] = []
+    for item in data.get("tracks") or []:
+        picked = _track_raw_notes(item)
+        if picked:
+            break
+    if not picked:
         return []
+    picked.sort(key=lambda pair: pair[0])
     notes = []
-    for note in (track.get("mainGroup") or {}).get("notes") or []:
-        onset = note["onset"] / 1_470_000
+    for blick_onset, note in picked:
+        onset = blick_onset / 1_470_000
         notes.append(Note(
             start=tick_to_sec(round(onset)),
             end=tick_to_sec(round(onset + note["duration"] / 1_470_000)),

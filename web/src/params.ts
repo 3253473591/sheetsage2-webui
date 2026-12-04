@@ -27,6 +27,7 @@ const HIDDEN_PARAM_KEYS = new Set([
   'asr_model',
   'source',
   'lyrics_lrc',
+  'ko_aligner',
 ])
 
 /** `/api/env` 还没回来时的兜底：版式照原型留着，值用服务端的默认。 */

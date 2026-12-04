@@ -265,11 +265,7 @@ def step_models(manifest: dict, *, mode: str, with_17b: bool, with_ja: bool,
     if mode == "minimal":
         if "asr_1.7b" in optional and not with_17b:
             size = repositories[optional["asr_1.7b"]]["bytes"]
-            say(f"    （1.7B 识别模型是可选项，{human_bytes(size)}，在 02_models.bat 里选 3）")
-        if "ja_aligner" in optional and not with_ja:
-            size = repositories[optional["ja_aligner"]]["bytes"]
-            say(f"    （中/粤/英/日/韩均已默认走随包 40M TIFA 对齐器，不用额外下；"
-                f"仅需韩语 Qwen 对齐器兜底/对比时再在 02_models.bat 选 2，{human_bytes(size)}，实测效果可能不如 TIFA）")
+            say(f"    （1.7B 识别模型是可选项，{human_bytes(size)}，在 02_models.bat 里选 2）")
 
     plan = sum(repositories[repo]["bytes"] for repo in repos)
     say(f"    档位 {mode}：{len(repos)} 个仓库，合计 {human_bytes(plan)}"
@@ -428,16 +424,13 @@ def main(argv: list[str] | None = None) -> int:
         else:
             say()
             say("  这次要下载哪一套？（说明见 README）")
-            say("    1  默认（中/粤/英/日/韩全支持）            约 4.3 GB  —— 推荐")
-            say("    2  韩语 Qwen 对齐器（可选，实测可能倒退）   +1.7 GB")
-            say("    3  提高歌词识别精度（适合大显存）          +4.5 GB")
-            say("    4  暂不下载（下次启动还会再问）")
-            answer = input("  选一个 1/2/3/4（回车 = 1）: ").strip() or "1"
+            say("    1  默认（11 语种全支持）                  约 4.3 GB  —— 推荐")
+            say("    2  提高歌词识别精度（1.7B，适合大显存）     +4.5 GB")
+            say("    3  暂不下载（下次启动还会再问）")
+            answer = input("  选一个 1/2/3（回车 = 1）: ").strip() or "1"
             if answer == "2":
-                mode, with_ja = "minimal", True
-            elif answer == "3":
                 mode, with_17b = "minimal", True
-            elif answer == "4":
+            elif answer == "3":
                 mode = "skip"
             else:
                 mode = "minimal"

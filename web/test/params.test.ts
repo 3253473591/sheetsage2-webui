@@ -42,16 +42,11 @@ describe('参数行', () => {
     expect(language.inline).toBeUndefined()
   })
 
-  it('语言选韩语时，TIFA（默认）/ Qwen（可选）内联跟在语言下拉框后，不单独分行', () => {
+  it('语言选韩语时不再展开 TIFA/Qwen 切换控件（统一默认 TIFA）', () => {
     const lyrics = paramRows(FALLBACK_PARAMS.lyrics, { language: 'Korean' })
     expect(lyrics.map((row) => row.key)).toEqual(['skip_instrumental', 'language'])
     const language = lyrics.find((row) => row.key === 'language')!
-    expect(language.inline?.key).toBe('ko_aligner')
-    expect(language.inline?.value).toBe('tifa')
-    expect(language.inline?.options.map((item) => item.label)).toEqual(['TIFA（默认）', 'Qwen（可选）'])
-
-    const withQwen = paramRows(FALLBACK_PARAMS.lyrics, { language: 'Korean', ko_aligner: 'qwen' })
-    expect(withQwen.find((row) => row.key === 'language')!.inline?.value).toBe('qwen')
+    expect(language.inline).toBeUndefined()
   })
 
   it('歌词的「段落」默认只跑唱段（跳过前奏/间奏/尾奏），每个取值都带说明', () => {
