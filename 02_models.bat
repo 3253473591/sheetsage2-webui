@@ -5,8 +5,9 @@ rem
 rem  Run this when you want to add a model set to an existing
 rem  install, for example:
 rem    - higher lyric accuracy (1.7B ASR model, needs VRAM)
+rem    - GAME vocal melody model (keeps triplets and true octave)
 rem
-rem  It asks the same 1-3 menu as 01_install.bat and only touches
+rem  It asks the same 1-5 menu as 01_install.bat and only touches
 rem  the models folder - the environment is left alone.
 rem
 rem  ASCII ONLY, no parentheses in echoed text (same rule as

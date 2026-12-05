@@ -37,7 +37,7 @@
     }
   ],
   "models": {
-    "note": "对齐器不再默认下载：TIFA 随包带（models/TIFA-1.0），中/粤/英/日/韩全部默认可用；Qwen3-ForcedAligner 仅作韩语可选对比兜底（实测可能倒退），用 --with-ja 才下。",
+    "note": "对齐器已由随包 TIFA 接管（models/TIFA-1.0），中/粤/英/日/韩及 6 门欧语全部默认可用；GAME 为可选三连音/真实八度人声模型。",
     "minimal": [
       "m-a-p/SheetSage2",
       "m-a-p/MERT-v2-FullSong",
@@ -45,17 +45,17 @@
     ],
     "optional": {
       "asr_1.7b": "Qwen/Qwen3-ASR-1.7B",
-      "ja_aligner": "Qwen/Qwen3-ForcedAligner-0.6B"
+      "game": "xcyl114514/GAME-1.0.3"
     },
     "full": [
       "m-a-p/SheetSage2",
       "m-a-p/MERT-v2-FullSong",
       "Qwen/Qwen3-ASR-1.7B",
       "Qwen/Qwen3-ASR-0.6B",
-      "Qwen/Qwen3-ForcedAligner-0.6B"
+      "xcyl114514/GAME-1.0.3"
     ],
     "minimal_bytes": 4644363888,
-    "full_bytes": 11187552165,
+    "full_bytes": 9988278993,
     "repositories": {
       "m-a-p/SheetSage2": {
         "target": "models/SheetSage2",
@@ -85,13 +85,13 @@
         "bytes": 1880620391,
         "minimal": true
       },
-      "Qwen/Qwen3-ForcedAligner-0.6B": {
-        "target": "models/Qwen3-ForcedAligner-0.6B",
+      "xcyl114514/GAME-1.0.3": {
+        "target": "models/GAME-1.0.3",
         "revision": "master",
-        "files": 11,
-        "bytes": 1840073172,
+        "files": 21,
+        "bytes": 640800000,
         "minimal": false,
-        "note": "仅作韩语可选对齐器兜底（实测时间贴合度可能不如默认 TIFA）；中/粤/英/日/韩均由随包 TIFA 默认负责"
+        "note": "GAME 1.0.3 ONNX 三档人声旋律提取模型（small/medium/large，默认按需拉取 medium）"
       }
     },
     "api": "https://www.modelscope.cn/api/v1/models/{repo}/repo/files?Revision={revision}&Recursive=true"

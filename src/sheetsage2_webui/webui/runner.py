@@ -136,8 +136,10 @@ RANGE_SECONDS: dict[str, float] = {"30": 30.0, "60": 60.0}
 
 #: 「量化」参数：`off` 关掉，其余（默认 `grid`）吸到网格（一拍 / 32）。
 QUANTIZE_OFF = "off"
+QUANTIZE_16_TRIPLET = "16_triplet"
 #: 面板与日志里给用户看的量化网格名。网格步长 = 一拍 / 96（直线支 × 三连音支）。
 QUANTIZE_LABEL = "128 分三连音网格"
+QUANTIZE_16_TRIPLET_LABEL = "16 分 + 三连音网格"
 
 #: 旋律音高修正：**固定**降一个八度（模型旋律整体高一个八度，而和弦轨是准的）。
 #: 不做成面板参数——虚拟歌姬本来就不会按原调调音，用户不需要选。值就是
@@ -147,14 +149,27 @@ PITCH_LABEL = "降一个八度（固定）"
 
 
 def transcribe_options(job: Job) -> dict[str, Any]:
-    """工程参数 -> `pipeline.run` 的关键字（范围 / 量化）。
+    """工程参数 -> `pipeline.run` 的关键字（范围 / 量化 / 人声旋律后端）。
 
     「精度 / 设备」不走这里：那是**加载模型时**的事，见 `EngineProvider.config_for`。
     音高也不走这里：它是固定值（`pipeline.run` 的默认参数就是 `PITCH_SEMITONES`）。
     """
+    q_mode = str(job.options.get("quantize") or "grid")
     options: dict[str, Any] = {
-        "quantize": str(job.options.get("quantize") or "") != QUANTIZE_OFF,
+        "quantize": q_mode != QUANTIZE_OFF,
     }
+    if q_mode == QUANTIZE_16_TRIPLET:
+        options["quantize_divisor"] = 24
+        options["quantize_max_shift"] = 1
+    vocal_backend = str(job.options.get("vocal_backend") or "sheetsage2")
+    if vocal_backend == "game":
+        options["vocal_backend"] = "game"
+        stem = job.stems.get("vocal")
+        if stem and stem.get("path"):
+            options["vocal_audio"] = str(stem["path"])
+        lang = str(job.options.get("language") or "").strip()
+        if lang:
+            options["game_language"] = lang
     span = str(job.options.get("range") or "full")
     seconds = RANGE_SECONDS.get(span)
     if seconds is not None:
@@ -228,9 +243,13 @@ class RunnerSession:
         config = self.engine.config_for(job)
         options = transcribe_options(job)
         span = str(job.options.get("range") or "full")
+        q_mode = str(job.options.get("quantize") or "grid")
+        q_text = "关闭" if q_mode == QUANTIZE_OFF else (QUANTIZE_16_TRIPLET_LABEL if q_mode == QUANTIZE_16_TRIPLET else QUANTIZE_LABEL)
+        vb = str(job.options.get("vocal_backend") or "sheetsage2")
         progress.log(f"扒谱参数：精度 {config.dtype} · 设备 {config.device} · "
                      f"范围 {span if span != 'full' else '整首'} · "
-                     f"量化 {'关闭' if not options['quantize'] else QUANTIZE_LABEL} · "
+                     f"量化 {q_text} · "
+                     f"人声 {'GAME' if vb == 'game' else 'SheetSage2'} · "
                      f"音高 {PITCH_LABEL}")
         engine = self.engine.get(progress, config)
         progress.check()

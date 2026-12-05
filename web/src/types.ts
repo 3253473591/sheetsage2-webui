@@ -75,6 +75,7 @@ export interface JobOptions {
   device?: string
   range?: string
   quantize?: string
+  vocal_backend?: string
   asr_model?: string
   source?: string
   /** 段落：`vocal` = 只跑唱段（跳过前奏/间奏/尾奏） / `all` = 全部段落。 */

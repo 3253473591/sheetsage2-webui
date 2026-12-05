@@ -28,6 +28,8 @@ from .meta import write_meta
 from .pitch import DEFAULT_SEMITONES as PITCH_SEMITONES
 from .pitch import apply as apply_pitch_shift, warnings_for as pitch_warnings
 from .quantize import (
+    GRID_DIVISOR,
+    MAX_SHIFT_COLS,
     QuantizeStats,
     note_shift_seconds,
     quantize_tracks,
@@ -166,6 +168,12 @@ def run(
     simplicity: float = 0.0,
     pitch_shift: int = PITCH_SEMITONES,
     octave_fix: bool = True,
+    vocal_backend: str = "sheetsage2",
+    vocal_audio: str | Path | None = None,
+    game_model: str | Path | None = None,
+    game_language: str | None = None,
+    quantize_divisor: int | None = None,
+    quantize_max_shift: int | None = None,
     write: bool = True,
     **options: Any,
 ) -> dict[str, Any]:
@@ -230,6 +238,49 @@ def run(
     vocal = [n for n in notes if n["track"] == 0]
     instrumental = [n for n in notes if n["track"] == 1]
 
+    extra_octave_shift = 0
+    if str(vocal_backend or "sheetsage2").lower() == "game":
+        from .game_extractor import GameExtractor, filter_notes_by_vocal_sections
+
+        extractor = GameExtractor(model_dir=game_model)
+        game_target = Path(vocal_audio) if vocal_audio else audio_path
+        game_res = extractor.extract(game_target, language=game_language)
+        game_notes = game_res.notes
+        # 混音原曲跑 GAME 时，用 SheetSage2 的段落表过滤前奏/间奏/尾奏的伴奏误触发
+        if not vocal_audio:
+            game_notes = filter_notes_by_vocal_sections(game_notes, _rows(labs.get("structure")))
+        max_sec = options.get("max_seconds")
+        game_rows: list[list[float]] = []
+        for gn in game_notes:
+            if max_sec is not None and gn.start >= float(max_sec):
+                continue
+            ed = min(gn.end, float(max_sec)) if max_sec is not None else gn.end
+            if ed > gn.start:
+                game_rows.append([gn.start, ed, float(gn.pitch), 0.0])
+        vocal = notes_to_ticks(game_rows, timeline)
+        notes = sorted(vocal + instrumental, key=lambda n: (n["tick"], n["track"]))
+    elif vocal:
+        # SheetSage2 模式下，若本机已安装 GAME 且 CUDA 可用（仅 ~5 秒），用 GAME 的真实八度自动校准
+        try:
+            import onnxruntime as ort
+            from .game_extractor import (
+                GameExtractor,
+                available_game_models,
+                calibrate_octave_from_reference,
+            )
+
+            if "CUDAExecutionProvider" in ort.get_available_providers() and available_game_models():
+                extractor = GameExtractor(model_dir=game_model)
+                game_target = Path(vocal_audio) if vocal_audio else audio_path
+                game_res = extractor.extract(game_target, language=game_language)
+                vocal, extra_octave_shift = calibrate_octave_from_reference(
+                    vocal, [gn.pitch for gn in game_res.notes]
+                )
+                if extra_octave_shift:
+                    notes = sorted(vocal + instrumental, key=lambda n: (n["tick"], n["track"]))
+        except Exception:
+            pass
+
     # ---------------------------------------------------------- 量化
     # tick 域的音符直接来自秒的线性插值，落在任意 tick 上。这里把它们吸到网格
     # （`quantize.smart_quantize_musical`），卷帘才画得出格子、DAW 才导得进去。
@@ -245,6 +296,8 @@ def run(
             tick_length=timeline.tick_length,
             simplicity=simplicity,
             ticks_per_quarter=PPQ,
+            grid_divisor=int(quantize_divisor or GRID_DIVISOR),
+            max_shift=MAX_SHIFT_COLS if quantize_max_shift is None else quantize_max_shift,
         )
         quantize_shifts = note_shift_seconds(
             raw_tracks[0]["notes"] + raw_tracks[1]["notes"],

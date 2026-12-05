@@ -413,6 +413,7 @@ def smart_quantize_musical(
     ticks_per_quarter: int = DEFAULT_PPQ,
     *,
     bar_quarters: float | None = None,
+    grid_divisor: int = GRID_DIVISOR,
     max_shift: int | None = MAX_SHIFT_COLS,
 ) -> Result:
     """任意 PPQ → 内部标度 → 量化 → 换回原 PPQ。
@@ -432,9 +433,9 @@ def smart_quantize_musical(
     """
     if ticks_per_quarter <= 0:
         raise ValueError("ticks_per_quarter 必须为正")
-    if ticks_per_quarter % GRID_DIVISOR:
+    if ticks_per_quarter % grid_divisor:
         raise ValueError(
-            f"PPQ 必须是 {GRID_DIVISOR} 的倍数（= 一拍的 1/{GRID_DIVISOR} 才是整数 tick），"
+            f"PPQ 必须是 {grid_divisor} 的倍数（= 一拍的 1/{grid_divisor} 才是整数 tick），"
             f"收到 {ticks_per_quarter}")
 
     # `beat` 是一拍（阶梯周期），`grid_divisor` 给网格分辨率：
@@ -447,7 +448,7 @@ def smart_quantize_musical(
         eng = [(int(Fraction(s) * scale), int(Fraction(e) * scale)) for s, e in notes]
 
     res = smart_quantize(eng, simplicity=simplicity,
-                         beat=TICKS_PER_QUARTER, grid_divisor=GRID_DIVISOR,
+                         beat=TICKS_PER_QUARTER, grid_divisor=grid_divisor,
                          max_shift=max_shift)
     if res.ok:
         if same_scale:
@@ -523,6 +524,8 @@ def quantize_tracks(
     simplicity: float = 0.0,
     ticks_per_quarter: int = DEFAULT_PPQ,
     bar_quarters: float | None = None,
+    grid_divisor: int = GRID_DIVISOR,
+    max_shift: int | None = MAX_SHIFT_COLS,
 ) -> tuple[list[list[dict[str, Any]]], QuantizeStats]:
     """对 `project.json` 的分轨音符做量化。
 
@@ -532,14 +535,15 @@ def quantize_tracks(
     单条轨道一条记录链，所以只对"单声部"轨道成立——`vocal` / `instrumental`
     各自是单声部，符合前提。轨道内音符重叠会让量化判失败，此时该轨保持原样。
 
-    **网格步长 = 一拍的 1/96**（= `ticks_per_quarter / 96`，PPQ1920 时 20 tick），
+    **默认网格步长 = 一拍的 1/96**（= `ticks_per_quarter / 96`，PPQ1920 时 20 tick），
+    也支持传入 `grid_divisor=12`（16 分音符 + 三连音网格，PPQ1920 时 160 tick）等；
     与拍号无关；`bar_quarters` 已经不用了，只是为了兼容老调用方仍然接受
     （给了也不影响结果）。
     """
     stats = QuantizeStats(simplicity=simplicity,
                           picked_bar_quarters=float(bar_quarters or 4.0))
-    # 网格步长（项目 tick）= 一拍 / 96（32 × 3，直线族 + 三连音族），与拍号无关
-    stats.grid_ticks = max(1, int(round(ticks_per_quarter / GRID_DIVISOR)))
+    # 网格步长（项目 tick）= 一拍 / grid_divisor，与拍号无关
+    stats.grid_ticks = max(1, int(round(ticks_per_quarter / grid_divisor)))
     out_tracks: list[list[dict[str, Any]]] = []
 
     for track in tracks:
@@ -555,7 +559,9 @@ def quantize_tracks(
         pairs = [(int(notes[i]["tick"]), int(notes[i]["tick"]) + max(1, int(notes[i]["dur"])))
                  for i in order]
         result = smart_quantize_musical(pairs, simplicity=simplicity,
-                                       ticks_per_quarter=ticks_per_quarter)
+                                        ticks_per_quarter=ticks_per_quarter,
+                                        grid_divisor=grid_divisor,
+                                        max_shift=max_shift)
         if not result.ok:
             stats.failed_tracks += 1
             stats.messages.append(f"{track.get('id')}: {result.message}")

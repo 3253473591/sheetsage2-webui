@@ -5,6 +5,7 @@ import BatchDialog from '@/components/BatchDialog.vue'
 import BatchExportDialog from '@/components/BatchExportDialog.vue'
 import BatchView from '@/components/BatchView.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import DropPairDialog from '@/components/DropPairDialog.vue'
 import LogDrawer from '@/components/LogDrawer.vue'
 import LyricsDrawer from '@/components/LyricsDrawer.vue'
 import PipelineStages from '@/components/PipelineStages.vue'
@@ -13,7 +14,7 @@ import ResultsPanel from '@/components/ResultsPanel.vue'
 import TrackList from '@/components/TrackList.vue'
 import TrashDialog from '@/components/TrashDialog.vue'
 import { classifyDrop } from '@/batch'
-import { readDroppedFiles } from '@/drop'
+import { readDroppedFiles, splitDroppedFiles } from '@/drop'
 import { useAudioPlayer } from '@/composables/useAudio'
 import { useStudio } from '@/composables/useStudio'
 import { deleteWarning } from '@/confirm'
@@ -93,6 +94,7 @@ const showTrash = ref(false)
 const showBatchDialog = ref(false)
 /** 拖拽多文件/文件夹进来时暂存待确认的文件，进 BatchDialog 选好参数再上传开跑。 */
 const droppedBatch = ref<{ files: File[]; folderName: string } | null>(null)
+const pendingPair = ref<{ mix: File; stem: File; hint: string } | null>(null)
 
 /** 导入备份（G22）：隐藏的 file input，点顶栏按钮时触发。 */
 const backupInput = ref<HTMLInputElement | null>(null)
@@ -264,6 +266,13 @@ async function onDrop(event: DragEvent): Promise<void> {
   if (kind === 'unsupported') {
     error.value = '没认出音频文件：支持 wav / mp3 / flac / m4a…'
     return
+  }
+  if (kind === 'pair') {
+    const { mix, stem, note } = splitDroppedFiles(files)
+    if (mix && stem) {
+      pendingPair.value = { mix, stem, hint: note }
+      return
+    }
   }
   void create(files)
 }
@@ -459,7 +468,7 @@ function toggleTheme(): void {
       </main>
     </div>
 
-    <div v-if="dragOver" class="drop-overlay">松开鼠标，新建工程（拖两个：第一个当混音原曲，第二个当干声）</div>
+    <div v-if="dragOver" class="drop-overlay">松开鼠标，新建工程（拖 2 个音频可确认原曲/干声或走批量）</div>
     <div
       v-if="uploadProgress !== null"
       class="drop-overlay"
@@ -483,6 +492,23 @@ function toggleTheme(): void {
     >
       有任务在后台运行
     </div>
+
+    <DropPairDialog
+      v-if="pendingPair"
+      :mix="pendingPair.mix"
+      :stem="pendingPair.stem"
+      :hint="pendingPair.hint"
+      @cancel="pendingPair = null"
+      @confirm="(mix, stem) => {
+        pendingPair = null
+        void create([mix, stem], { mix, stem })
+      }"
+      @batch="(batchFiles) => {
+        pendingPair = null
+        droppedBatch = { files: batchFiles, folderName: '拖入的 2 个音频' }
+        showBatchDialog = true
+      }"
+    />
 
     <BatchDialog
       v-if="showBatchDialog"

@@ -35,7 +35,11 @@ PARAM_SPECS: dict[str, list[dict[str, Any]]] = {
                      {"value": "60", "label": "前 60 秒"}]},
         {"key": "quantize", "label": "量化", "default": "grid",
          "options": [{"value": "grid", "label": "128 分三连音网格"},
+                     {"value": "16_triplet", "label": "16 分 + 三连音网格"},
                      {"value": "off", "label": "不量化"}]},
+        {"key": "vocal_backend", "label": "人声旋律", "default": "sheetsage2",
+         "options": [{"value": "sheetsage2", "label": "SheetSage2"},
+                     {"value": "game", "label": "GAME（保留三连音）"}]},
     ],
     "lyrics": [
         {"key": "asr_model", "label": "模型", "default": "1.7B",

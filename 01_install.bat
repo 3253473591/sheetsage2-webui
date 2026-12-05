@@ -14,16 +14,18 @@ rem    - pip install the project + deps (Tsinghua mirror)
 rem    - download the models: it ASKS which set to fetch
 rem        1  default (11 languages)      ~4.3 GB  <- recommended
 rem        2  higher ASR accuracy (1.7B)  +4.5 GB
-rem        3  not now (00_start will remind you next time)
+rem        3  GAME vocal melody (triplets)+187 MB
+rem        4  1.7B + GAME (full optional) +4.7 GB
+rem        5  not now (00_start will remind you next time)
 rem
 rem  Usage:
-rem    01_install.bat              interactive (asks 1-3)
+rem    01_install.bat              interactive (asks 1-5)
 rem    01_install.bat --check      report only, download nothing
-rem    01_install.bat --models full  everything (~10.4 GB)
+rem    01_install.bat --models full  everything (~9.0 GB)
 rem
 rem  NOTE: Bundled TIFA covers all 11 languages out of the box.
-rem  Power users can still pass --with-1.7b instead of picking a menu
-rem  entry; testers should just pick 1-3.
+rem  Power users can pass --with-1.7b / --with-game instead of picking
+rem  a menu entry; testers should just pick 1-5.
 rem ============================================================
 chcp 65001 >nul 2>nul
 setlocal

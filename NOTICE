@@ -32,7 +32,13 @@ models/SheetSage2/LICENSE 与 models/SheetSage2/THIRD_PARTY_NOTICES.md。
 ------------------------------------------------------------------
 歌词识别使用 Qwen3-ASR（qwen-asr 包），模型权重各自带有原始许可。
 
-4. FFmpeg
+4. OpenVPI (GAME / TIFA)
+------------------------------------------------------------------
+人声旋律提取可选后端使用 OpenVPI GAME (Generative Adaptive MIDI Extractor)
+ONNX 模型（https://github.com/openvpi/GAME），逐字歌词对齐使用 OpenVPI TIFA
+（https://github.com/openvpi/tifa），各自遵循其原始开源许可。
+
+5. FFmpeg
 ------------------------------------------------------------------
 音频解码使用 FFmpeg 命令行程序（不随本仓库分发）。
 FFmpeg 构建按 LGPL-2.1-or-later 或（启用 GPL 组件时）GPL 分发；

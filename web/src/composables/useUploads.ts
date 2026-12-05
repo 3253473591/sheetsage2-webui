@@ -34,11 +34,18 @@ export function useUploads(deps: UploadDeps) {
   }
 
   /**
-   * 建工程。可以一次给多个文件（一次拖两个）：第一个当混音原曲，第二个当干声。
+   * 建工程。可以一次给多个文件（一次拖两个）：第一个当混音原曲，第二个当干声；
+   * 也可由确认弹窗直接传入明确的 `explicitPair`（避免再次按文件名覆盖用户的互换）。
    */
-  async function create(files: File[] | File): Promise<void> {
+  async function create(
+    files: File[] | File,
+    explicitPair?: { mix: File; stem: File | null },
+  ): Promise<void> {
     const list = Array.isArray(files) ? files : [files]
-    const { mix, stem, note } = splitDroppedFiles(list)
+    const resolved = explicitPair
+      ? { mix: explicitPair.mix, stem: explicitPair.stem, note: '' }
+      : splitDroppedFiles(list)
+    const { mix, stem, note } = resolved
     if (!mix) return
     deps.onError('')
     uploadProgress.value = 0

@@ -12,12 +12,13 @@
 | `venv` | 用包里 `runtime\\python` 建 `.venv`（自带 pip，不需要 uv） | `.venv\\Scripts\\python.exe` 在 |
 | `torch` | torch + torchaudio 轮子：先看 `wheels/`，没有再按清单下（2.7 GB，可续传） | `.venv` 里 `import torch` 已经能过 |
 | `pip` | `pip install -e ".[web,svp]" transformers==4.57.6 qwen-asr`（走清华镜像） | `sheetsage2_webui` + `fastapi` 都能 import |
-| `models` | 模型：默认**最小集 4.3 GB**（对齐器已随包带）；1.7B 识别模型可选（+4.5 GB），日语对齐器要 `--with-ja`（+1.7 GB） | `models/<仓库名>/config.json` 等关键文件在 |
+| `models` | 模型：默认**最小集 4.3 GB**（TIFA 对齐器随包带）；1.7B 识别模型可选（+4.5 GB），GAME 人声模型要 `--with-game`（+187 MB） | `models/<仓库名>/config.json` 等关键文件在 |
 | `selfcheck` | `import torch` + CUDA 可用性 + ffmpeg 版本 + 模型齐不齐，写 `bootstrap-state.json` | 每次跑 |
 
     runtime\\python\\python.exe tools\\bootstrap.py                 # 全流程
     runtime\\python\\python.exe tools\\bootstrap.py --check         # 只体检，不下载
     runtime\\python\\python.exe tools\\bootstrap.py --with-1.7b     # 额外下 1.7B
+    runtime\\python\\python.exe tools\\bootstrap.py --with-game     # 额外下 GAME 人声模型
     runtime\\python\\python.exe tools\\bootstrap.py --dry-run       # 只打印要下什么
 """
 
@@ -35,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from downloader import download, fetch_json, free_space, human_bytes  # noqa: E402
-from modelscope import download_repo, missing_files  # noqa: E402
+from modelscope import download_repo, list_files, missing_files  # noqa: E402
 
 MANIFEST = ROOT / "downloads.json"
 WHEELS = ROOT / "wheels"
@@ -228,14 +229,26 @@ def step_pip(manifest: dict, *, dry_run: bool) -> None:
             "    [x] 依赖装失败（pip 返回 {code}）。看着上面的报错：多半是网络断在中途，"
             "重跑 01_install.bat 即可；一直失败就把整段输出发我。".format(code=code))
 
+    # g2pflow[lstm] 会带入纯 CPU 版 onnxruntime；替换为与 cu128 匹配的 onnxruntime-gpu==1.23.2
+    say("    正在切换 onnxruntime-gpu==1.23.2（GAME CUDA 加速，约 233 MB）…")
+    run([VENV_PYTHON, "-m", "pip", "uninstall", "-y", "onnxruntime"], dry_run=dry_run)
+    ort_code = run([
+        VENV_PYTHON, "-m", "pip", "install", "onnxruntime-gpu==1.23.2",
+        "--index-url", manifest["pypi"]["index_url"],
+        "--timeout", "120",
+        "--retries", "5",
+        "--no-cache-dir",
+    ], dry_run=dry_run)
+    if ort_code and not dry_run:
+        say("    [!] onnxruntime-gpu 安装失败，将保留 CPU 兜底（可稍后重跑 01_install.bat 修复）")
+
 
 def chosen_repos(manifest: dict, mode: str, with_17b: bool,
-                 with_ja: bool = False) -> list[str]:
+                 with_game: bool = False) -> list[str]:
     """按档位给出要下的仓库。
 
-    **对齐器不再默认下**：TIFA 随包带，中/粤/英都用它；只有日语/韩语还需要
-    Qwen3-ForcedAligner（TIFA 1.0 没有日语/韩语的离线 G2P），所以它挪进了可选，
-    用 `--with-ja` 才下。
+    TIFA 已随包带并接管全部 11 门语言，不再提供 Qwen3-ForcedAligner；
+    1.7B 识别模型（`--with-1.7b`）与 GAME 人声旋律模型（`--with-game`）作为可选项。
     """
     models = manifest["models"]
     repositories = models["repositories"]
@@ -246,16 +259,16 @@ def chosen_repos(manifest: dict, mode: str, with_17b: bool,
     repos = list(models["minimal"])                 # 默认最小集
     optional = models.get("optional") or {}
     asr_17b = optional.get("asr_1.7b")
-    ja_aligner = optional.get("ja_aligner")
+    game_repo = optional.get("game")
     if with_17b and asr_17b:
         repos.append(asr_17b)
-    if with_ja and ja_aligner:
-        repos.append(ja_aligner)
+    if with_game and game_repo:
+        repos.append(game_repo)
     return [repo for repo in dict.fromkeys(repos) if repo in repositories]
 
 
-def step_models(manifest: dict, *, mode: str, with_17b: bool, with_ja: bool,
-                dry_run: bool) -> list[dict]:
+def step_models(manifest: dict, *, mode: str, with_17b: bool, with_game: bool,
+                game_tier: str = "medium", dry_run: bool) -> list[dict]:
     title("[5/6] 模型")
     models = manifest["models"]
     repositories = models["repositories"]
@@ -265,19 +278,31 @@ def step_models(manifest: dict, *, mode: str, with_17b: bool, with_ja: bool,
             mark_models_pending()
         return []
 
-    repos = chosen_repos(manifest, mode, with_17b, with_ja)
+    repos = chosen_repos(manifest, mode, with_17b, with_game)
     optional = models.get("optional") or {}
+    game_repo = optional.get("game")
+    effective_tier = "all" if mode == "full" else game_tier
+
+    def _repo_bytes(repo: str) -> int:
+        if repo == game_repo and effective_tier != "all":
+            tier_bytes = {"small": 51_050_000, "medium": 196_000_000, "large": 393_800_000}
+            return tier_bytes.get(effective_tier, repositories[repo]["bytes"])
+        return repositories[repo]["bytes"]
+
     if mode == "minimal":
         if "asr_1.7b" in optional and not with_17b:
             size = repositories[optional["asr_1.7b"]]["bytes"]
-            say(f"    （1.7B 识别模型是可选项，{human_bytes(size)}，在 02_models.bat 里选 2）")
+            say(f"    （1.7B 识别模型是可选项，{human_bytes(size)}，在 02_models.bat 里选 2 或 4）")
+        if game_repo and not with_game:
+            say("    （GAME 人声模型是可选项，medium 约 187 MB，在 02_models.bat 里选 3 或 4）")
 
-    plan = sum(repositories[repo]["bytes"] for repo in repos)
+    plan = sum(_repo_bytes(repo) for repo in repos)
     say(f"    档位 {mode}：{len(repos)} 个仓库，合计 {human_bytes(plan)}"
         f"（按 10 MB/s 约 {plan / 10 / 1024 / 1024 / 60:.0f} 分钟；"
         f"进度条一行一个文件，末尾会写'总 x/y'）")
     for repo in repos:
-        say(f"      · {repo:<30} {human_bytes(repositories[repo]['bytes'])}"
+        tag = f" [{effective_tier}]" if repo == game_repo else ""
+        say(f"      · {repo + tag:<30} {human_bytes(_repo_bytes(repo))}"
             f" -> {repositories[repo]['target']}")
     if dry_run:
         return [{"repo": repo, "dry_run": True} for repo in repos]
@@ -286,11 +311,19 @@ def step_models(manifest: dict, *, mode: str, with_17b: bool, with_ja: bool,
     done_before = 0
     for repo in repos:
         info = repositories[repo]
+        filtered_files = None
+        if repo == game_repo and effective_tier != "all":
+            all_files = list_files(repo, revision=info.get("revision", "master"))
+            filtered_files = [
+                f for f in all_files
+                if "/" not in f.path or effective_tier in f.path.split("/", 1)[0].lower()
+            ]
         result = download_repo(repo, ROOT / info["target"],
                                revision=info.get("revision", "master"),
+                               files=filtered_files,
                                done_bytes_before=done_before, grand_total=plan,
                                progress=True)
-        done_before += info["bytes"]
+        done_before += _repo_bytes(repo)
         results.append(result)
     say(f"    模型下完：累计 {human_bytes(min(done_before, plan))}/{human_bytes(plan)}")
     mark_models_pending(False)
@@ -397,9 +430,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="模型档位：minimal 最小集（默认）/ full 全量 / skip 跳过")
     parser.add_argument("--with-1.7b", dest="with_17b", action="store_true",
                         help="在最小集之外**额外**下 1.7B 识别模型（+4.5 GB，专有名词更准）")
-    parser.add_argument("--with-ja", dest="with_ja", action="store_true",
-                        help="额外下 Qwen 对齐器（+1.7 GB）：只在唱**日语/韩语**歌时需要，"
-                             "中/粤/英用随包的 TIFA")
+    parser.add_argument("--with-game", dest="with_game", action="store_true",
+                        help="在最小集之外**额外**下 GAME 人声旋律模型（默认 medium +187 MB）")
+    parser.add_argument("--game-tier", dest="game_tier", default="medium",
+                        choices=("small", "medium", "large", "all"),
+                        help="GAME 模型档位：medium（默认，187 MB）/ small / large / all（611 MB）")
     parser.add_argument("--check", action="store_true", help="只体检，什么都不下")
     parser.add_argument("--dry-run", action="store_true", help="只打印要做的事")
     args = parser.parse_args(argv)
@@ -420,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = args.models
     with_17b = args.with_17b
-    with_ja = args.with_ja
+    with_game = args.with_game
     if mode is None:
         if "models" not in steps:
             mode = "skip"
@@ -431,11 +466,17 @@ def main(argv: list[str] | None = None) -> int:
             say("  这次要下载哪一套？（说明见 README）")
             say("    1  默认（11 语种全支持）                  约 4.3 GB  —— 推荐")
             say("    2  提高歌词识别精度（1.7B，适合大显存）     +4.5 GB")
-            say("    3  暂不下载（下次启动还会再问）")
-            answer = input("  选一个 1/2/3（回车 = 1）: ").strip() or "1"
+            say("    3  补充 GAME 人声模型（保留三连音与八度）   +187 MB")
+            say("    4  1.7B + GAME 全部装齐                    +4.7 GB")
+            say("    5  暂不下载（下次启动还会再问）")
+            answer = input("  选一个 1/2/3/4/5（回车 = 1）: ").strip() or "1"
             if answer == "2":
                 mode, with_17b = "minimal", True
             elif answer == "3":
+                mode, with_game = "minimal", True
+            elif answer == "4":
+                mode, with_17b, with_game = "minimal", True, True
+            elif answer == "5":
                 mode = "skip"
             else:
                 mode = "minimal"
@@ -458,7 +499,8 @@ def main(argv: list[str] | None = None) -> int:
         step_pip(manifest, dry_run=args.dry_run)
     if "models" in steps:
         model_results = step_models(manifest, mode=mode, with_17b=with_17b,
-                                    with_ja=with_ja, dry_run=args.dry_run)
+                                    with_game=with_game, game_tier=args.game_tier,
+                                    dry_run=args.dry_run)
     if "selfcheck" in steps:
         report["selfcheck"] = step_selfcheck(manifest, model_results, dry_run=args.dry_run)
 
